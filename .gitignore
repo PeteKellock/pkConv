@@ -1,0 +1,8 @@
+# Protected local-only directories (at any depth)
+[zZ]_*/
+[zZ][zZ]_*/
+
+# Local build and generated output
+/build/
+/DerivedData/
+.DS_Store
