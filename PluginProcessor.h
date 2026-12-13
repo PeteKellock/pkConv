@@ -1,0 +1,125 @@
+#pragma once
+
+#include <JuceHeader.h>
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+class PkConvAudioProcessor final : public juce::AudioProcessor
+{
+public:
+    struct WaveformChannel
+    {
+        std::vector<float> minimum;
+        std::vector<float> maximum;
+    };
+
+    struct KernelDisplayData
+    {
+        juce::String filename;
+        double sampleRate = 0.0;
+        double durationSeconds = 0.0;
+        int channelCount = 0;
+        double maxChannelEnergy = 0.0;
+        std::array<WaveformChannel, 2> waveform;
+    };
+
+    PkConvAudioProcessor();
+    ~PkConvAudioProcessor() override;
+
+    void prepareToPlay (double sampleRate, int maximumExpectedSamplesPerBlock) override;
+    void releaseResources() override;
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlock;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+    const juce::String getName() const override { return JucePlugin_Name; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 120.0; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+    void getStateInformation (juce::MemoryBlock& destinationData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
+    juce::AudioProcessorParameter* getBypassParameter() const override;
+
+    void loadKernelFile (int stage, const juce::File& file);
+    void clearKernel (int stage);
+    KernelDisplayData getKernelDisplayData (int stage) const;
+    juce::String getLastLoadError() const;
+    bool waitForKernelRequests (int timeoutMilliseconds);
+    float getDspLoad() const noexcept { return dspLoadPercent.load (std::memory_order_relaxed); }
+    juce::AudioProcessorValueTreeState parameters;
+
+private:
+    struct KernelSnapshot
+    {
+        juce::AudioBuffer<float> samples;
+        juce::String filename;
+        double sampleRate = 0.0;
+        double maxChannelEnergy = 0.0;
+    };
+
+    struct InstallPayload;
+    struct LoadRequest;
+    class KernelWorker;
+
+    static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+    void enqueueFileRequest (int stage, juce::File file);
+    void enqueueBufferRequest (int stage, KernelSnapshot snapshot);
+    void enqueueClearRequest (int stage);
+    void updateSnapshotFromPayload (const InstallPayload& payload);
+    void retirePayloadFromAudioThread (int stage, InstallPayload* payload) noexcept;
+    void processLimiter (juce::AudioBuffer<float>& buffer, int startSample, int numSamples) noexcept;
+
+    std::unique_ptr<KernelWorker> kernelWorker;
+    std::array<std::atomic<InstallPayload*>, 2> pendingInstalls {};
+    std::array<std::atomic<InstallPayload*>, 2> retiredPayloads {};
+    std::array<InstallPayload*, 2> deferredRetirement {};
+    std::array<InstallPayload*, 2> activeEngines {};
+    std::array<InstallPayload*, 2> previousEngines {};
+    std::array<bool, 2> transitionActive {};
+    std::array<int, 2> transitionProgress {};
+
+    mutable std::mutex snapshotMutex;
+    std::array<KernelSnapshot, 2> snapshots;
+    std::array<KernelDisplayData, 2> displayData;
+    juce::String lastLoadError;
+    mutable std::mutex preparationMutex;
+    std::atomic<int> outstandingRequests { 0 };
+
+    juce::AudioBuffer<float> dryBuffer;
+    juce::AudioBuffer<float> stageOldBuffer;
+    juce::AudioBuffer<float> stageNewBuffer;
+    juce::SmoothedValue<float> wetDrySmoother;
+    std::vector<float> limiterPeakValues;
+    std::vector<std::uint64_t> limiterPeakIndices;
+    std::size_t limiterDequeHead = 0;
+    std::size_t limiterDequeTail = 0;
+    std::vector<std::array<float, 2>> limiterDelay;
+    std::size_t limiterDelayIndex = 0;
+    std::uint64_t limiterSampleIndex = 0;
+    float limiterGain = 1.0f;
+    float limiterReleaseCoefficient = 0.0f;
+    int limiterLookAheadSamples = 0;
+    int kernelTransitionSamples = 0;
+    double currentSampleRate = 44100.0;
+    int maximumBlockSize = 512;
+    int activeChannels = 2;
+    std::atomic<float> dspLoadPercent { 0.0f };
+    float smoothedDspLoadPercent = 0.0f;
+
+    friend class KernelWorker;
+};
+

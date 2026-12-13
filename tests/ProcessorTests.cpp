@@ -1,0 +1,400 @@
+#include "PluginEditor.h"
+
+#include <cmath>
+#include <iostream>
+
+namespace
+{
+int failures = 0;
+
+void check (bool condition, const juce::String& message)
+{
+    std::cout << (condition ? "[PASS] " : "[FAIL] ") << message << '\n';
+    if (! condition)
+        ++failures;
+}
+
+juce::File outputFolder()
+{
+    juce::File folder (PKCONV_TEST_OUTPUT_DIR);
+    folder.createDirectory();
+    return folder;
+}
+
+juce::File writeAudioFile (const juce::String& name, bool aiff,
+                           const juce::AudioBuffer<float>& samples, double sampleRate)
+{
+    const auto file = outputFolder().getChildFile (name);
+    file.deleteFile();
+    std::unique_ptr<juce::OutputStream> stream (file.createOutputStream());
+    if (stream == nullptr)
+        return {};
+
+    std::unique_ptr<juce::AudioFormat> format = aiff
+        ? std::unique_ptr<juce::AudioFormat> (std::make_unique<juce::AiffAudioFormat>())
+        : std::unique_ptr<juce::AudioFormat> (std::make_unique<juce::WavAudioFormat>());
+    auto options = juce::AudioFormatWriterOptions {}
+        .withSampleRate (sampleRate)
+        .withChannelLayout (juce::AudioChannelSet::canonicalChannelSet (samples.getNumChannels()))
+        .withBitsPerSample (24);
+    auto writer = format->createWriterFor (stream, options);
+    if (writer == nullptr || ! writer->writeFromAudioSampleBuffer (samples, 0, samples.getNumSamples()))
+        return {};
+    writer.reset();
+    return file;
+}
+
+juce::AudioBuffer<float> makeKernel (int channels, int frames, float impulse = 1.0f)
+{
+    juce::AudioBuffer<float> buffer (channels, frames);
+    buffer.clear();
+    for (int channel = 0; channel < channels; ++channel)
+        buffer.setSample (channel, 0, impulse * (channel == 0 ? 1.0f : 0.5f));
+    return buffer;
+}
+
+juce::AudioBuffer<float> makeTwoTapKernel (float secondTap)
+{
+    juce::AudioBuffer<float> buffer (1, 2);
+    buffer.setSample (0, 0, 1.0f);
+    buffer.setSample (0, 1, secondTap);
+    return buffer;
+}
+
+void runUntil (PkConvAudioProcessor& processor, const std::function<bool()>& ready,
+               int timeoutMilliseconds = 2500)
+{
+    const auto deadline = juce::Time::getMillisecondCounter() + static_cast<juce::uint32> (timeoutMilliseconds);
+    while (juce::Time::getMillisecondCounter() < deadline && ! ready())
+    {
+        juce::AudioBuffer<float> silence (2, 256);
+        silence.clear();
+        juce::MidiBuffer midi;
+        processor.processBlock (silence, midi);
+        juce::Thread::sleep (2);
+    }
+    if (ready())
+        for (int i = 0; i < 24; ++i)
+        {
+            juce::AudioBuffer<float> silence (2, 256);
+            silence.clear();
+            juce::MidiBuffer midi;
+            processor.processBlock (silence, midi);
+            juce::Thread::sleep (2);
+        }
+}
+
+void testFileLoadingAndFailurePreservation()
+{
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+    auto mono = makeKernel (1, 4);
+    const auto wav = writeAudioFile ("mono.wav", false, mono, 44100.0);
+    const auto stereo = makeKernel (2, 8);
+    const auto aiff = writeAudioFile ("stereo.aiff", true, stereo, 48000.0);
+    check (wav.existsAsFile() && aiff.existsAsFile(), "test WAV and AIFF assets were written");
+
+    processor.loadKernelFile (0, wav);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (0).filename == "mono.wav"; });
+    const auto stage0 = processor.getKernelDisplayData (0);
+    check (stage0.filename == "mono.wav" && stage0.channelCount == 1,
+           "stage 1 independently loads a mono WAV");
+    check (std::abs (stage0.sampleRate - 48000.0) < 0.1 && stage0.durationSeconds > 0.0,
+           "WAV source rate is converted to the active host rate");
+    check (std::abs (stage0.maxChannelEnergy - 1.0) < 1.0e-4,
+           "non-silent mono kernel receives unit-energy normalization");
+
+    processor.loadKernelFile (1, aiff);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (1).filename == "stereo.aiff"; });
+    const auto stage1 = processor.getKernelDisplayData (1);
+    check (stage1.filename == "stereo.aiff" && stage1.channelCount == 2,
+           "stage 2 independently loads a stereo AIFF");
+    check (std::abs (stage1.maxChannelEnergy - 1.0) < 1.0e-4,
+           "stereo kernel uses one shared gain based on its more energetic channel");
+
+    auto invalid = outputFolder().getChildFile ("invalid.wav");
+    invalid.replaceWithText ("not audio");
+    processor.loadKernelFile (0, invalid);
+    runUntil (processor, [&] { return processor.getLastLoadError().isNotEmpty(); });
+    check (processor.getKernelDisplayData (0).filename == "mono.wav",
+           "failed file decode preserves the active kernel");
+
+    processor.clearKernel (1);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (1).channelCount == 0; });
+    check (processor.getKernelDisplayData (0).filename == "mono.wav"
+           && processor.getKernelDisplayData (1).channelCount == 0,
+           "clearing one stage leaves the other stage loaded");
+}
+
+void testSilentKernelAndStateRoundTrip()
+{
+    PkConvAudioProcessor source;
+    source.prepareToPlay (48000.0, 512);
+    auto signal = makeKernel (2, 16);
+    auto fileA = writeAudioFile ("state-one.wav", false, signal, 48000.0);
+    auto fileB = writeAudioFile ("state-two.aif", true, makeKernel (1, 16, 0.5f), 48000.0);
+    source.loadKernelFile (0, fileA);
+    source.loadKernelFile (1, fileB);
+    runUntil (source, [&] { return source.getKernelDisplayData (0).channelCount == 2
+                                 && source.getKernelDisplayData (1).channelCount == 1; });
+
+    auto silent = juce::AudioBuffer<float> (1, 4);
+    silent.clear();
+    const auto silentFile = writeAudioFile ("silent.wav", false, silent, 48000.0);
+    source.loadKernelFile (0, silentFile);
+    runUntil (source, [&] { return source.getKernelDisplayData (0).filename == "silent.wav"; });
+    check (source.getKernelDisplayData (0).maxChannelEnergy == 0.0,
+           "silent kernel is retained without division by zero or extreme gain");
+
+    auto nearSilent = juce::AudioBuffer<float> (1, 4);
+    nearSilent.clear();
+    nearSilent.setSample (0, 0, 1.0e-5f);
+    const auto nearSilentFile = writeAudioFile ("near-silent.wav", false, nearSilent, 48000.0);
+    source.loadKernelFile (0, nearSilentFile);
+    runUntil (source, [&] { return source.getKernelDisplayData (0).filename == "near-silent.wav"; });
+    check (source.getKernelDisplayData (0).maxChannelEnergy > 0.0
+           && source.getKernelDisplayData (0).maxChannelEnergy < 1.0e-8,
+           "near-silent kernel remains below the normalization guard without extreme gain");
+
+    source.loadKernelFile (0, fileA);
+    runUntil (source, [&] { return source.getKernelDisplayData (0).filename == "state-one.wav"; });
+    source.parameters.getParameter ("pluginOn")->setValueNotifyingHost (0.0f);
+    source.parameters.getParameter ("wetDry")->setValueNotifyingHost (0.25f);
+    juce::MemoryBlock state;
+    source.getStateInformation (state);
+    fileA.deleteFile();
+    fileB.deleteFile();
+
+    PkConvAudioProcessor restored;
+    restored.prepareToPlay (48000.0, 512);
+    restored.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+    runUntil (restored, [&] { return restored.getKernelDisplayData (0).filename == "state-one.wav"
+                                   && restored.getKernelDisplayData (1).filename == "state-two.aif"; });
+    check (restored.getKernelDisplayData (0).channelCount == 2
+           && restored.getKernelDisplayData (1).channelCount == 1,
+           "host state embeds and restores both active kernels without their source files");
+    check (restored.parameters.getRawParameterValue ("pluginOn")->load() < 0.5f
+           && std::abs (restored.parameters.getRawParameterValue ("wetDry")->load() - 0.25f) < 0.01f,
+           "host state restores Plugin On and Wet/Dry values");
+}
+
+void testIndependentStagesAndSerialConvolution()
+{
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+    processor.parameters.getParameter ("wetDry")->setValueNotifyingHost (1.0f);
+    const auto firstFile = writeAudioFile ("serial-first.wav", false, makeTwoTapKernel (1.0f), 48000.0);
+    const auto secondFile = writeAudioFile ("serial-second.aiff", true, makeTwoTapKernel (-1.0f), 48000.0);
+    processor.loadKernelFile (0, firstFile);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (0).filename == "serial-first.wav"; });
+
+    const auto renderImpulse = [&processor]
+    {
+        juce::AudioBuffer<float> block (2, 512);
+        block.clear();
+        block.setSample (0, 0, 1.0f);
+        block.setSample (1, 0, 1.0f);
+        juce::MidiBuffer midi;
+        processor.processBlock (block, midi);
+        return block;
+    };
+    auto stageOne = renderImpulse();
+    const auto latency = processor.getLatencySamples();
+    check (std::abs (stageOne.getSample (0, latency) - stageOne.getSample (0, latency + 1)) < 0.03f
+           && stageOne.getSample (0, latency) > 0.4f
+           && std::abs (processor.getKernelDisplayData (0).maxChannelEnergy - 1.0) < 1.0e-4,
+           "stage 1 alone applies its full normalized static kernel");
+
+    processor.loadKernelFile (1, secondFile);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (1).filename == "serial-second.aiff"; });
+    auto both = renderImpulse();
+    check (std::abs (both.getSample (0, latency) - 0.5f) < 0.04f
+           && std::abs (both.getSample (0, latency + 1)) < 0.04f
+           && std::abs (both.getSample (0, latency + 2) + 0.5f) < 0.04f,
+           "stage 2 processes stage 1 output in series");
+
+    processor.clearKernel (0);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (0).channelCount == 0; });
+    auto stageTwo = renderImpulse();
+    check (std::abs (stageTwo.getSample (0, latency) - 0.7071067f) < 0.03f
+           && std::abs (stageTwo.getSample (0, latency + 1) + 0.7071067f) < 0.03f,
+           "stage 2 operates independently when stage 1 is cleared");
+}
+
+void testMonoHostWithStereoKernel()
+{
+    PkConvAudioProcessor processor;
+    auto layout = processor.getBusesLayout();
+    layout.inputBuses.getReference (0) = juce::AudioChannelSet::mono();
+    layout.outputBuses.getReference (0) = juce::AudioChannelSet::mono();
+    check (processor.setBusesLayout (layout), "mono input/output host layout is accepted");
+    processor.prepareToPlay (48000.0, 512);
+    juce::AudioBuffer<float> stereoKernel (2, 1);
+    stereoKernel.setSample (0, 0, 1.0f);
+    stereoKernel.setSample (1, 0, 0.25f);
+    const auto file = writeAudioFile ("stereo-to-mono.wav", false, stereoKernel, 48000.0);
+    processor.loadKernelFile (0, file);
+    const auto deadline = juce::Time::getMillisecondCounter() + 2500;
+    while (juce::Time::getMillisecondCounter() < deadline
+           && processor.getKernelDisplayData (0).channelCount == 0)
+    {
+        juce::AudioBuffer<float> silence (1, 256);
+        silence.clear();
+        juce::MidiBuffer midi;
+        processor.processBlock (silence, midi);
+        juce::Thread::sleep (2);
+    }
+    for (int i = 0; i < 24; ++i)
+    {
+        juce::AudioBuffer<float> silence (1, 256);
+        silence.clear();
+        juce::MidiBuffer midi;
+        processor.processBlock (silence, midi);
+        juce::Thread::sleep (2);
+    }
+    juce::AudioBuffer<float> impulse (1, 512);
+    impulse.clear();
+    impulse.setSample (0, 0, 1.0f);
+    juce::MidiBuffer midi;
+    processor.processBlock (impulse, midi);
+    check (impulse.getSample (0, processor.getLatencySamples()) > 0.7f,
+           "mono host receives the left channel of a stereo kernel");
+}
+
+void testReplacementStressAndWaveforms()
+{
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+    const auto file = writeAudioFile ("replacement.wav", false, makeKernel (1, 64), 48000.0);
+    juce::MidiBuffer midi;
+    for (int request = 0; request < 24; ++request)
+    {
+        if ((request % 3) == 0)
+            processor.clearKernel (0);
+        else
+            processor.loadKernelFile (0, file);
+        juce::AudioBuffer<float> block (2, 512);
+        block.clear();
+        processor.processBlock (block, midi);
+        juce::Thread::sleep (1);
+    }
+    processor.loadKernelFile (0, file);
+    const auto deadline = juce::Time::getMillisecondCounter() + 2500;
+    while (juce::Time::getMillisecondCounter() < deadline
+           && (processor.getKernelDisplayData (0).filename != "replacement.wav"
+               || ! processor.waitForKernelRequests (1)))
+    {
+        juce::AudioBuffer<float> block (2, 512);
+        block.clear();
+        processor.processBlock (block, midi);
+        juce::Thread::sleep (2);
+    }
+    check (processor.getKernelDisplayData (0).filename == "replacement.wav",
+           "repeated load/clear requests settle on the latest prepared kernel");
+
+    KernelWaveform waveform ("Kernel 1", 0);
+    PkConvAudioProcessor::KernelDisplayData data;
+    data.sampleRate = 48000.0;
+    data.channelCount = 1;
+    data.durationSeconds = 0.001;
+    data.waveform[0].minimum.assign (512, -0.2f);
+    data.waveform[0].maximum.assign (512, 0.2f);
+    waveform.setSize (540, 260);
+    juce::Image image (juce::Image::ARGB, 540, 260, true);
+    juce::Graphics graphics (image);
+    waveform.setData (data);
+    waveform.paint (graphics);
+    data.channelCount = 2;
+    data.durationSeconds = 30.0;
+    data.waveform[1].minimum.assign (512, -0.1f);
+    data.waveform[1].maximum.assign (512, 0.1f);
+    waveform.setData (data);
+    waveform.paint (graphics);
+    check (data.durationSeconds == 30.0 && data.waveform[1].minimum.size() == 512,
+           "waveform painting handles short mono and long stereo time axes");
+
+    PkConvAudioProcessor editorProcessor;
+    std::unique_ptr<juce::AudioProcessorEditor> editor (editorProcessor.createEditor());
+    check (editor->getWidth() == 1248 && editor->getHeight() == 660
+           && editor->getNumChildComponents() >= 15,
+           "editor uses pkVowels default size and includes both stage control groups");
+}
+
+void testBypassSerialPathAndLimiter()
+{
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+    processor.parameters.getParameter ("wetDry")->setValueNotifyingHost (1.0f);
+
+    processor.parameters.getParameter ("pluginOn")->setValueNotifyingHost (0.0f);
+    juce::AudioBuffer<float> bypass (2, 256);
+    bypass.clear();
+    bypass.setSample (0, 0, 0.4f);
+    bypass.setSample (1, 0, -0.2f);
+    juce::MidiBuffer midi;
+    processor.processBlock (bypass, midi);
+    check (std::abs (bypass.getSample (0, 0) - 0.4f) < 1.0e-6f
+           && std::abs (bypass.getSample (1, 0) + 0.2f) < 1.0e-6f,
+           "Plugin On off safely bypasses the full signal path");
+
+    processor.parameters.getParameter ("pluginOn")->setValueNotifyingHost (1.0f);
+    juce::AudioBuffer<float> loud (2, 2048);
+    for (int i = 0; i < loud.getNumSamples(); ++i)
+    {
+        loud.setSample (0, i, 3.0f);
+        loud.setSample (1, i, -1.5f);
+    }
+    processor.processBlock (loud, midi);
+    auto maximum = 0.0f;
+    auto linkedError = 0.0f;
+    for (int i = processor.getLatencySamples() + 4; i < loud.getNumSamples(); ++i)
+    {
+        const auto left = loud.getSample (0, i);
+        const auto right = loud.getSample (1, i);
+        maximum = juce::jmax (maximum, juce::jmax (std::abs (left), std::abs (right)));
+        linkedError = juce::jmax (linkedError, std::abs (right - left * -0.5f));
+    }
+    check (maximum <= 1.0f, "linked limiter keeps output within the ±1.0 ceiling");
+    check (linkedError < 1.0e-4f, "linked limiter applies matching stereo attenuation");
+
+    processor.clearKernel (0);
+    processor.clearKernel (1);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (0).channelCount == 0
+                                   && processor.getKernelDisplayData (1).channelCount == 0; });
+    processor.prepareToPlay (48000.0, 512);
+    processor.parameters.getParameter ("wetDry")->setValueNotifyingHost (0.0f);
+    juce::AudioBuffer<float> input (2, 1024);
+    input.clear();
+    input.setSample (0, 0, 0.5f);
+    input.setSample (1, 0, 0.25f);
+    processor.processBlock (input, midi);
+    check (std::abs (input.getSample (0, processor.getLatencySamples()) - 0.5f) < 2.0e-3f
+           && std::abs (input.getSample (1, processor.getLatencySamples()) - 0.25f) < 2.0e-3f,
+           "0% Wet/Dry is fully dry through both empty stages and declared limiter latency");
+
+    processor.parameters.getParameter ("wetDry")->setValueNotifyingHost (1.0f);
+    juce::AudioBuffer<float> wetInput (2, 1024);
+    wetInput.clear();
+    wetInput.setSample (0, 0, 0.3f);
+    wetInput.setSample (1, 0, -0.15f);
+    processor.processBlock (wetInput, midi);
+    check (std::abs (wetInput.getSample (0, processor.getLatencySamples()) - 0.3f) < 2.0e-3f
+           && std::abs (wetInput.getSample (1, processor.getLatencySamples()) + 0.15f) < 2.0e-3f,
+           "100% Wet/Dry passes the fully wet serial path when both stages are empty");
+}
+}
+
+int main()
+{
+    juce::ScopedJuceInitialiser_GUI initialiseJuce;
+    std::cout << "pkConv processor checks\n";
+    testFileLoadingAndFailurePreservation();
+    testSilentKernelAndStateRoundTrip();
+    testIndependentStagesAndSerialConvolution();
+    testMonoHostWithStereoKernel();
+    testReplacementStressAndWaveforms();
+    testBypassSerialPathAndLimiter();
+    std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
+    return failures == 0 ? 0 : 1;
+}
+

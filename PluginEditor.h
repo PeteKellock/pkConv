@@ -1,0 +1,72 @@
+#pragma once
+
+#include "PluginProcessor.h"
+
+class PkConvLookAndFeel final : public juce::LookAndFeel_V4
+{
+public:
+    PkConvLookAndFeel();
+    juce::Font getTextButtonFont (juce::TextButton&, int buttonHeight) override;
+    void drawButtonBackground (juce::Graphics&, juce::Button&, const juce::Colour&,
+                               bool highlighted, bool down) override;
+    void drawGroupComponentOutline (juce::Graphics&, int width, int height,
+                                   const juce::String&, const juce::Justification&,
+                                   juce::GroupComponent&) override;
+    void drawToggleButton (juce::Graphics&, juce::ToggleButton&, bool highlighted, bool down) override;
+    void drawLinearSlider (juce::Graphics&, int x, int y, int width, int height,
+                           float sliderPosition, float minSliderPosition, float maxSliderPosition,
+                           juce::Slider::SliderStyle, juce::Slider&) override;
+};
+
+class KernelWaveform final : public juce::Component
+{
+public:
+    KernelWaveform (juce::String titleIn, int stageIn);
+    void setData (PkConvAudioProcessor::KernelDisplayData dataIn);
+    void paint (juce::Graphics& graphics) override;
+
+private:
+    juce::String title;
+    PkConvAudioProcessor::KernelDisplayData data;
+};
+
+class PkConvAudioProcessorEditor final : public juce::AudioProcessorEditor,
+                                         private juce::Timer
+{
+public:
+    explicit PkConvAudioProcessorEditor (PkConvAudioProcessor& processor);
+    ~PkConvAudioProcessorEditor() override;
+    void paint (juce::Graphics& graphics) override;
+    void resized() override;
+
+private:
+    void timerCallback() override;
+    void showKernelChooser (int stage);
+    void updateStageDisplay (int stage);
+    static juce::ApplicationProperties& getApplicationProperties();
+    static juce::File getRememberedKernelFolder();
+    static void rememberKernelFolder (const juce::File& folder);
+
+    PkConvAudioProcessor& audioProcessor;
+    PkConvLookAndFeel lookAndFeel;
+    juce::Label titleLabel;
+    juce::Label descriptionLabel;
+    juce::Label buildTimestampLabel;
+    juce::ToggleButton pluginOnToggle { "Plugin On" };
+    juce::Slider wetDrySlider;
+    juce::Label wetDryLabel;
+    juce::Label wetDryValue;
+    juce::Label dspLoadLabel;
+    juce::AudioProcessorValueTreeState::ButtonAttachment pluginOnAttachment;
+    juce::AudioProcessorValueTreeState::SliderAttachment wetDryAttachment;
+    std::array<juce::GroupComponent, 2> stageGroups;
+    std::array<juce::TextButton, 2> loadButtons { juce::TextButton { "Load Kernel" },
+                                                  juce::TextButton { "Load Kernel" } };
+    std::array<juce::TextButton, 2> clearButtons { juce::TextButton { "Clear Kernel" },
+                                                   juce::TextButton { "Clear Kernel" } };
+    std::array<juce::Label, 2> filenameLabels;
+    std::array<std::unique_ptr<KernelWaveform>, 2> waveforms;
+    std::array<std::unique_ptr<juce::FileChooser>, 2> fileChoosers;
+    juce::String lastShownError;
+};
+
