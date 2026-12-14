@@ -2,6 +2,26 @@
 
 #include "PluginProcessor.h"
 
+#include <cstdint>
+#include <vector>
+
+namespace PkConvEditorUI
+{
+struct WaveformTimeTick
+{
+    std::int64_t value = 0;
+    juce::String label;
+    double normalizedPosition = 0.0;
+    int labelX = 0;
+    int labelWidth = 0;
+    juce::Justification justification;
+};
+
+std::vector<WaveformTimeTick> makeWaveformTimeTicks (double durationSeconds,
+                                                     int plotX, int plotWidth,
+                                                     const juce::Font& labelFont);
+}
+
 class PkConvLookAndFeel final : public juce::LookAndFeel_V4
 {
 public:

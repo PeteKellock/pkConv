@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(pkConv VERSION 0.1.0 LANGUAGES C CXX)
+project(pkConv VERSION 0.1.1 LANGUAGES C CXX)
 
 enable_testing()
 add_subdirectory(../JUCE JUCE)
@@ -38,9 +38,10 @@ configure_file(cmake/BuildTimestamp.h.in "${PKCONV_GENERATED_DIR}/BuildTimestamp
 target_include_directories(pkConv PRIVATE "${PKCONV_GENERATED_DIR}")
 
 add_custom_target(pkConv_update_build_timestamp
-    COMMAND "${CMAKE_COMMAND}" -DOUTPUT_FILE="${PKCONV_GENERATED_DIR}/BuildTimestamp.h"
-            -DPROJECT_VERSION="${PROJECT_VERSION}"
-            -DPKCONV_BUILD_TIMESTAMP="${PKCONV_BUILD_TIMESTAMP}"
+    COMMAND "${CMAKE_COMMAND}" -E env "TZ=Asia/Singapore"
+            "${CMAKE_COMMAND}"
+            "-DOUTPUT_FILE=${PKCONV_GENERATED_DIR}/BuildTimestamp.h"
+            "-DPROJECT_VERSION=${PROJECT_VERSION}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/UpdateBuildTimestamp.cmake"
     BYPRODUCTS "${PKCONV_GENERATED_DIR}/BuildTimestamp.h" VERBATIM)
 add_dependencies(pkConv pkConv_update_build_timestamp)

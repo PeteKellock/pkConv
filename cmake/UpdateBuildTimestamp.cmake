@@ -2,6 +2,7 @@ if(NOT DEFINED OUTPUT_FILE OR NOT DEFINED PROJECT_VERSION)
     message(FATAL_ERROR "OUTPUT_FILE and PROJECT_VERSION are required")
 endif()
 
+set(ENV{TZ} "Asia/Singapore")
 string(TIMESTAMP PKCONV_BUILD_TIMESTAMP "%Y-%m-%d %H:%M:%S")
 file(WRITE "${OUTPUT_FILE}"
     "#pragma once\n#define PKCONV_VERSION \"${PROJECT_VERSION}\"\n#define PKCONV_BUILD_TIMESTAMP \"${PKCONV_BUILD_TIMESTAMP}\"\n")

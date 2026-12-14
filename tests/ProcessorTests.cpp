@@ -320,6 +320,60 @@ void testReplacementStressAndWaveforms()
            "editor uses pkVowels default size and includes both stage control groups");
 }
 
+void testWaveformTimeAxisTicks()
+{
+    const auto font = juce::Font (juce::FontOptions (8.0f));
+    const auto checkAxis = [&] (double durationSeconds, int plotX, int plotWidth,
+                                const juce::StringArray& expectedLabels,
+                                const juce::String& testName)
+    {
+        const auto ticks = PkConvEditorUI::makeWaveformTimeTicks (
+            durationSeconds, plotX, plotWidth, font);
+        if (ticks.size() != static_cast<size_t> (expectedLabels.size()))
+        {
+            check (false, testName);
+            return;
+        }
+        auto valid = true;
+        const auto useMilliseconds = durationSeconds < 1.0;
+        const auto durationUnits = durationSeconds * (useMilliseconds ? 1000.0 : 1.0);
+        for (size_t i = 0; i < ticks.size(); ++i)
+        {
+            const auto& tick = ticks[i];
+            const auto expectedPosition = static_cast<double> (tick.value) / durationUnits;
+            valid = valid && tick.label == expectedLabels[static_cast<int> (i)]
+                && std::abs (tick.normalizedPosition - expectedPosition) < 1.0e-12
+                && tick.labelX >= plotX
+                && tick.labelX + tick.labelWidth <= plotX + plotWidth
+                && ! tick.label.contains ("…") && ! tick.label.contains ("...");
+            if (i > 0)
+                valid = valid && ticks[i - 1].labelX + ticks[i - 1].labelWidth <= tick.labelX;
+        }
+        check (valid, testName);
+    };
+
+    checkAxis (0.120, 18, 492,
+               { "0 ms", "30 ms", "60 ms", "90 ms", "120 ms" },
+               "120 ms axis uses readable integer labels at exact time positions");
+    checkAxis (60.0, 18, 492,
+               { "0 s", "15 s", "30 s", "45 s", "60 s" },
+               "one-minute axis chooses integer 15-second ticks without clipping");
+
+    const auto longTicks = PkConvEditorUI::makeWaveformTimeTicks (3600.0, 18, 492, font);
+    auto longAxisReadable = longTicks.size() >= 3;
+    for (size_t i = 0; i < longTicks.size(); ++i)
+    {
+        const auto& tick = longTicks[i];
+        longAxisReadable = longAxisReadable && tick.label.endsWith (" s")
+            && tick.labelX >= 18 && tick.labelX + tick.labelWidth <= 510
+            && ! tick.label.contains (".") && ! tick.label.contains ("…")
+            && (i == 0 || (longTicks[i - 1].value < tick.value
+                && longTicks[i - 1].labelX + longTicks[i - 1].labelWidth <= tick.labelX));
+    }
+    check (longAxisReadable,
+           "hour-long axis keeps integer-second ticks separated at minimum editor width");
+}
+
 void testBypassSerialPathAndLimiter()
 {
     PkConvAudioProcessor processor;
@@ -393,6 +447,7 @@ int main()
     testIndependentStagesAndSerialConvolution();
     testMonoHostWithStereoKernel();
     testReplacementStressAndWaveforms();
+    testWaveformTimeAxisTicks();
     testBypassSerialPathAndLimiter();
     std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
     return failures == 0 ? 0 : 1;

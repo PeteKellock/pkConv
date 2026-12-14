@@ -1,22 +1,40 @@
 #include "PluginEditor.h"
 #include "BuildTimestamp.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <vector>
 
 namespace
 {
-const juce::Colour backgroundColour { 0xff303234 };
-const juce::Colour panelColour { 0xff252728 };
+const juce::Colour windowColour { 0xff292929 };
+const juce::Colour backgroundColour { 0xff2d2f30 };
+const juce::Colour panelColour { 0xff303234 };
 const juce::Colour borderColour { 0xff4a4d50 };
+const juce::Colour outerBorderColour { 0xff3e4143 };
 const juce::Colour accentColour { 0xff438fee };
 const juce::Colour primaryTextColour { 0xfff2f2f2 };
 const juce::Colour secondaryTextColour { 0xffb4b7ba };
 const juce::Colour inactiveTrackColour { 0xff50545a };
 
+constexpr float uiScale = 0.6f;
+int ui (int value) { return juce::roundToInt (static_cast<float> (value) * uiScale); }
+float ui (float value) { return value * uiScale; }
+
 juce::Font uiFont (float referenceHeight, bool bold = false)
 {
-    return juce::Font (juce::FontOptions (juce::jmax (8.0f, referenceHeight * 0.6f))
+    return juce::Font (juce::FontOptions (juce::jmax (8.0f, ui (referenceHeight)))
                            .withStyle (bold ? "Bold" : "Regular"));
+}
+
+int pluginOnToggleWidth()
+{
+    const juce::Font font = uiFont (20.0f);
+    const auto labelWidth = juce::roundToInt (
+        juce::GlyphArrangement::getStringWidth (font, "Plugin On"));
+    const auto switchWidth = std::max (32, ui (48));
+    return labelWidth + 7 + switchWidth + 2 * ui (2);
 }
 
 void configureLabel (juce::Label& label, const juce::String& text, float referenceHeight,
@@ -40,6 +58,74 @@ juce::String fitFilename (const juce::String& filename, const juce::Font& font, 
         shortened = shortened.dropLastCharacters (1);
     return shortened.isEmpty() ? juce::String() : shortened + ellipsis;
 }
+
+std::int64_t chooseTimeTickInterval (double durationUnits, int plotWidth,
+                                     const juce::Font& font, const juce::String& unitSuffix)
+{
+    const auto maxLabelValue = static_cast<std::int64_t> (std::floor (durationUnits));
+    const auto widestLabel = juce::String (maxLabelValue) + unitSuffix;
+    const auto labelWidth = static_cast<int> (std::ceil (
+        juce::GlyphArrangement::getStringWidth (font, widestLabel)));
+    const auto minTickSpacing = labelWidth + ui (8);
+    const auto intervalsThatFit = juce::jmax (1, (plotWidth - 1) / juce::jmax (1, minTickSpacing));
+    const auto desiredIntervals = juce::jmax (1, juce::jmin (5, intervalsThatFit));
+    const auto desiredInterval = durationUnits / static_cast<double> (desiredIntervals);
+
+    constexpr std::array<std::int64_t, 9> niceSteps { 1, 2, 5, 10, 15, 20, 30, 50, 60 };
+    std::vector<std::int64_t> candidates;
+    for (std::int64_t scale = 1; scale <= 1000000000000000LL; scale *= 10)
+        for (const auto step : niceSteps)
+            candidates.push_back (step * scale);
+    std::sort (candidates.begin(), candidates.end());
+
+    for (const auto candidate : candidates)
+    {
+        if (static_cast<double> (candidate) < desiredInterval)
+            continue;
+
+        const auto spacing = static_cast<double> (candidate) / durationUnits
+            * static_cast<double> (plotWidth - 1);
+        if (spacing >= static_cast<double> (minTickSpacing))
+            return candidate;
+    }
+
+    return candidates.back();
+}
+}
+
+std::vector<PkConvEditorUI::WaveformTimeTick> PkConvEditorUI::makeWaveformTimeTicks (
+    double durationSeconds, int plotX, int plotWidth, const juce::Font& labelFont)
+{
+    if (durationSeconds <= 0.0 || plotWidth <= 0)
+        return {};
+
+    const auto useMilliseconds = durationSeconds < 1.0;
+    const auto unitScale = useMilliseconds ? 1000.0 : 1.0;
+    const auto durationUnits = durationSeconds * unitScale;
+    const auto unitSuffix = useMilliseconds ? juce::String (" ms") : juce::String (" s");
+    const auto tickInterval = chooseTimeTickInterval (durationUnits, plotWidth,
+                                                       labelFont, unitSuffix);
+    const auto lastWholeTick = static_cast<std::int64_t> (std::floor (durationUnits));
+
+    std::vector<WaveformTimeTick> ticks;
+    for (std::int64_t tick = 0; tick <= lastWholeTick; tick += tickInterval)
+    {
+        const auto normalizedPosition = static_cast<double> (tick) / durationUnits;
+        const auto label = juce::String (tick) + unitSuffix;
+        const auto labelWidth = static_cast<int> (std::ceil (
+            juce::GlyphArrangement::getStringWidth (labelFont, label))) + 2;
+        const auto pixelX = static_cast<float> (plotX)
+            + static_cast<float> (normalizedPosition * static_cast<double> (plotWidth - 1));
+        const auto centeredLabelX = juce::roundToInt (
+            pixelX - static_cast<float> (labelWidth) * 0.5f);
+        const auto labelX = juce::jlimit (plotX, plotX + plotWidth - labelWidth,
+                                          centeredLabelX);
+        const auto justification = labelX == plotX ? juce::Justification::centredLeft
+            : labelX + labelWidth == plotX + plotWidth ? juce::Justification::centredRight
+                                                       : juce::Justification::centred;
+        ticks.push_back ({ tick, label, normalizedPosition, labelX, labelWidth, justification });
+    }
+    return ticks;
 }
 
 PkConvLookAndFeel::PkConvLookAndFeel()
@@ -72,11 +158,11 @@ void PkConvLookAndFeel::drawButtonBackground (juce::Graphics& g, juce::Button& b
         colour = colour.brighter (0.16f);
     else if (highlighted)
         colour = colour.brighter (0.08f);
-    const auto bounds = button.getLocalBounds().toFloat().reduced (0.6f);
+    const auto bounds = button.getLocalBounds().toFloat().reduced (ui (1.0f));
     g.setColour (colour);
-    g.fillRoundedRectangle (bounds, 4.2f);
+    g.fillRoundedRectangle (bounds, ui (7.0f));
     g.setColour (juce::Colour (0xff686c71));
-    g.drawRoundedRectangle (bounds, 4.2f, 0.6f);
+    g.drawRoundedRectangle (bounds, ui (7.0f), ui (1.0f));
 }
 
 void PkConvLookAndFeel::drawGroupComponentOutline (juce::Graphics& g, int width, int height,
@@ -96,9 +182,9 @@ void PkConvLookAndFeel::drawGroupComponentOutline (juce::Graphics& g, int width,
 void PkConvLookAndFeel::drawToggleButton (juce::Graphics& g, juce::ToggleButton& button,
                                           bool highlighted, bool down)
 {
-    auto bounds = button.getLocalBounds().toFloat().reduced (1.2f, 1.8f);
-    constexpr auto switchWidth = 28.8f;
-    constexpr auto switchHeight = 18.0f;
+    auto bounds = button.getLocalBounds().toFloat().reduced (ui (2.0f), ui (3.0f));
+    const auto switchWidth = std::max (32.0f, ui (48.0f));
+    const auto switchHeight = std::max (18.0f, ui (26.0f));
     const auto switchX = bounds.getRight() - switchWidth;
     const auto switchY = bounds.getCentreY() - switchHeight * 0.5f;
     const auto track = juce::Rectangle<float> (switchX, switchY, switchWidth, switchHeight);
@@ -107,13 +193,13 @@ void PkConvLookAndFeel::drawToggleButton (juce::Graphics& g, juce::ToggleButton&
     else if (highlighted) trackColour = trackColour.brighter (0.08f);
     g.setColour (trackColour);
     g.fillRoundedRectangle (track, switchHeight * 0.5f);
-    constexpr auto thumbDiameter = 13.8f;
-    const auto thumbX = button.getToggleState() ? track.getRight() - thumbDiameter - 1.8f
-                                                : track.getX() + 1.8f;
+    const auto thumbDiameter = switchHeight - ui (6.0f);
+    const auto thumbX = button.getToggleState() ? track.getRight() - thumbDiameter - ui (3.0f)
+                                                : track.getX() + ui (3.0f);
     g.setColour (juce::Colour (0xfff2f3f4));
     g.fillEllipse (thumbX, track.getCentreY() - thumbDiameter * 0.5f,
                    thumbDiameter, thumbDiameter);
-    const auto textArea = bounds.withRight (switchX - 4.2f);
+    const auto textArea = bounds.withRight (switchX - 7.0f);
     g.setColour (button.findColour (juce::ToggleButton::textColourId));
     g.setFont (uiFont (20.0f));
     g.drawFittedText (button.getButtonText(), textArea.toNearestInt(),
@@ -132,15 +218,22 @@ void PkConvLookAndFeel::drawLinearSlider (juce::Graphics& g, int x, int y, int w
         return;
     }
     const auto centreY = static_cast<float> (y) + static_cast<float> (height) * 0.5f;
-    constexpr auto thumbDiameter = 10.2f;
-    const auto left = static_cast<float> (x) + 4.2f;
-    const auto right = static_cast<float> (x + width) - 4.2f;
+    const auto thumbDiameter = std::max (10.0f, ui (17.0f));
+    const auto left = static_cast<float> (x) + 2.0f;
+    const auto right = static_cast<float> (x + width) - 2.0f;
     const auto thumbX = juce::jlimit (left, right, sliderPosition);
+    const auto trackHeight = std::max (4.0f, ui (6.0f));
     g.setColour (slider.findColour (juce::Slider::backgroundColourId));
-    g.fillRoundedRectangle (left, centreY - 2.0f, right - left, 4.0f, 2.0f);
+    g.fillRoundedRectangle (left, centreY - trackHeight * 0.5f, right - left,
+                            trackHeight, trackHeight * 0.5f);
     g.setColour (slider.findColour (juce::Slider::trackColourId));
-    g.fillRoundedRectangle (left, centreY - 2.0f, juce::jmax (0.0f, thumbX - left), 4.0f, 2.0f);
+    g.fillRoundedRectangle (left, centreY - trackHeight * 0.5f,
+                            juce::jmax (0.0f, thumbX - left), trackHeight, trackHeight * 0.5f);
     g.setColour (juce::Colour (0xffbfc4ca));
+    g.fillEllipse (thumbX - thumbDiameter * 0.5f + ui (0.7f),
+                   centreY - thumbDiameter * 0.5f + ui (1.0f),
+                   thumbDiameter, thumbDiameter);
+    g.setColour (slider.findColour (juce::Slider::thumbColourId));
     g.fillEllipse (thumbX - thumbDiameter * 0.5f, centreY - thumbDiameter * 0.5f,
                    thumbDiameter, thumbDiameter);
 }
@@ -161,14 +254,14 @@ void KernelWaveform::paint (juce::Graphics& g)
 {
     auto bounds = getLocalBounds().toFloat();
     g.setColour (panelColour);
-    g.fillRoundedRectangle (bounds, 4.0f);
+    g.fillRoundedRectangle (bounds, ui (8.0f));
     g.setColour (borderColour);
-    g.drawRoundedRectangle (bounds, 4.0f, 1.0f);
+    g.drawRoundedRectangle (bounds, ui (8.0f), ui (1.0f));
 
-    auto area = getLocalBounds().reduced (12, 9);
-    auto heading = area.removeFromTop (22);
+    auto area = getLocalBounds().reduced (ui (12), ui (9));
+    auto heading = area.removeFromTop (ui (22));
     g.setColour (primaryTextColour);
-    g.setFont (uiFont (20.0f, true));
+    g.setFont (uiFont (17.0f, true));
     g.drawText (title, heading, juce::Justification::centredLeft);
     if (data.channelCount == 0 || data.durationSeconds <= 0.0)
     {
@@ -178,51 +271,40 @@ void KernelWaveform::paint (juce::Graphics& g)
         return;
     }
 
-    const auto labelHeight = 18;
+    const auto labelHeight = ui (18);
     auto plot = area;
-    plot.removeFromBottom (labelHeight + 6);
+    plot.removeFromBottom (labelHeight + ui (6));
     const auto laneCount = data.channelCount == 2 ? 2 : 1;
     const auto laneHeight = plot.getHeight() / laneCount;
     const auto plotWidth = juce::jmax (1, plot.getWidth());
-    auto tickCount = juce::jlimit (5, 10, static_cast<int> (std::ceil (data.durationSeconds / 0.5)) + 1);
-    tickCount = juce::jmin (tickCount, juce::jmax (2, plotWidth / 58));
-
-    g.setFont (uiFont (13.0f));
-    for (int tick = 0; tick < tickCount; ++tick)
+    const auto labelFont = uiFont (10.0f);
+    g.setFont (labelFont);
+    const auto ticks = PkConvEditorUI::makeWaveformTimeTicks (
+        data.durationSeconds, plot.getX(), plotWidth, labelFont);
+    for (const auto& tick : ticks)
     {
-        const auto proportion = static_cast<float> (tick) / static_cast<float> (tickCount - 1);
-        const auto x = plot.getX() + proportion * static_cast<float> (plotWidth - 1);
+        const auto x = static_cast<float> (plot.getX())
+            + static_cast<float> (tick.normalizedPosition * static_cast<double> (plotWidth - 1));
         g.setColour (borderColour);
         g.drawVerticalLine (juce::roundToInt (x), static_cast<float> (plot.getY()),
                             static_cast<float> (plot.getBottom()));
-        const auto seconds = data.durationSeconds * proportion;
-        juce::String label = seconds < 1.0 ? juce::String (seconds * 1000.0, 0) + " ms"
-                                           : juce::String (seconds, seconds < 10.0 ? 1 : 0) + " s";
-        auto labelArea = juce::Rectangle<int> (juce::roundToInt (x - 30.0f), plot.getBottom() + 2, 60, labelHeight);
-        if (tick == 0) labelArea.setX (plot.getX());
-        if (tick == tickCount - 1) labelArea.setX (plot.getRight() - 60);
+        auto labelArea = juce::Rectangle<int> (tick.labelX, plot.getBottom() + ui (2),
+                                                tick.labelWidth, labelHeight);
         g.setColour (secondaryTextColour);
-        g.drawText (label, labelArea, tick == 0 ? juce::Justification::centredLeft
-                                                : tick == tickCount - 1 ? juce::Justification::centredRight
-                                                                        : juce::Justification::centred);
+        g.drawText (tick.label, labelArea, tick.justification);
     }
 
     for (int channel = 0; channel < laneCount; ++channel)
     {
+        const auto laneY = plot.getY() + channel * laneHeight;
         auto lane = juce::Rectangle<float> (static_cast<float> (plot.getX()),
-                                            static_cast<float> (plot.getY() + channel * laneHeight),
+                                            static_cast<float> (laneY),
                                             static_cast<float> (plotWidth),
-                                            static_cast<float> (laneHeight));
+                                            static_cast<float> (channel == laneCount - 1
+                                                ? plot.getBottom() - laneY : laneHeight));
         const auto centreY = lane.getCentreY();
         g.setColour (borderColour.withAlpha (0.7f));
         g.drawHorizontalLine (juce::roundToInt (centreY), lane.getX(), lane.getRight());
-        if (data.channelCount == 2)
-        {
-            g.setColour (secondaryTextColour);
-            g.setFont (uiFont (12.0f));
-            g.drawText (channel == 0 ? "L" : "R", juce::Rectangle<int> (plot.getX() + 2,
-                juce::roundToInt (lane.getY()), 14, 16), juce::Justification::centredLeft);
-        }
         const auto& wave = data.waveform[static_cast<size_t> (channel)];
         if (wave.minimum.empty() || wave.maximum.empty())
             continue;
@@ -231,8 +313,10 @@ void KernelWaveform::paint (juce::Graphics& g)
         {
             const auto x = lane.getX() + static_cast<float> (point)
                 * (lane.getWidth() - 1.0f) / static_cast<float> (wave.minimum.size() - 1);
-            const auto minY = centreY - wave.minimum[point] * (lane.getHeight() * 0.43f);
-            const auto maxY = centreY - wave.maximum[point] * (lane.getHeight() * 0.43f);
+            const auto minimum = juce::jlimit (-1.0f, 1.0f, wave.minimum[point]);
+            const auto maximum = juce::jlimit (-1.0f, 1.0f, wave.maximum[point]);
+            const auto minY = centreY - minimum * (lane.getHeight() * 0.5f);
+            const auto maxY = centreY - maximum * (lane.getHeight() * 0.5f);
             g.drawVerticalLine (juce::roundToInt (x), juce::jmin (minY, maxY), juce::jmax (minY, maxY));
         }
     }
@@ -245,13 +329,14 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
 {
     setLookAndFeel (&lookAndFeel);
     setOpaque (true);
-    configureLabel (titleLabel, "pkConv", 42.0f, primaryTextColour, true);
-    configureLabel (descriptionLabel, "Twin Convolver", 24.0f, secondaryTextColour);
-    configureLabel (buildTimestampLabel, "pkConv " PKCONV_VERSION " · Build: " PKCONV_BUILD_TIMESTAMP,
-                    16.0f, secondaryTextColour);
-    configureLabel (wetDryLabel, "Wet/Dry", 20.0f);
-    configureLabel (wetDryValue, "100%", 20.0f, primaryTextColour, true);
-    configureLabel (dspLoadLabel, "DSP Load: 0.0%", 20.0f, secondaryTextColour);
+    configureLabel (titleLabel, "pkConv", 42.0f, juce::Colour (0xfff5f5f5), true);
+    configureLabel (descriptionLabel, "Twin Convolver", 24.0f);
+    configureLabel (buildTimestampLabel, "Build: " PKCONV_BUILD_TIMESTAMP,
+                    16.0f, primaryTextColour);
+    configureLabel (wetDryLabel, "Dry/Wet", 20.0f, primaryTextColour, true);
+    configureLabel (wetDryValue, "100%", 17.0f);
+    wetDryValue.setJustificationType (juce::Justification::centredRight);
+    configureLabel (dspLoadLabel, "DSP Load: 0.0%", 20.0f);
     const std::array<juce::Component*, 7> headerComponents {
         &titleLabel, &descriptionLabel, &buildTimestampLabel, &pluginOnToggle,
         &wetDryLabel, &wetDryValue, &dspLoadLabel
@@ -299,28 +384,60 @@ PkConvAudioProcessorEditor::~PkConvAudioProcessorEditor()
 
 void PkConvAudioProcessorEditor::paint (juce::Graphics& g)
 {
-    g.fillAll (backgroundColour);
+    g.fillAll (windowColour);
+    auto outerBounds = getLocalBounds().reduced (ui (4)).toFloat();
+    g.setColour (backgroundColour);
+    g.fillRoundedRectangle (outerBounds, ui (9.0f));
+    g.setColour (outerBorderColour);
+    g.drawRoundedRectangle (outerBounds, ui (9.0f), ui (1.0f));
+
+    for (const auto& group : stageGroups)
+    {
+        const auto bounds = group.getBounds().toFloat();
+        g.setColour (panelColour);
+        g.fillRoundedRectangle (bounds, ui (8.0f));
+        g.setColour (borderColour);
+        g.drawRoundedRectangle (bounds, ui (8.0f), ui (1.0f));
+    }
+
+    const auto header = getLocalBounds().reduced (ui (28), ui (8)).removeFromTop (ui (62));
+    const auto dividerX = titleLabel.getRight() + ui (4);
+    g.setColour (juce::Colour (0xff777b7e));
+    g.drawVerticalLine (dividerX, static_cast<float> (header.getY() + ui (9)),
+                        static_cast<float> (header.getBottom() - ui (9)));
 }
 
 void PkConvAudioProcessorEditor::resized()
 {
-    auto bounds = getLocalBounds().reduced (20, 10);
-    auto header = bounds.removeFromTop (58);
-    titleLabel.setBounds (header.removeFromLeft (150));
-    auto titleCopy = header.removeFromLeft (350);
-    descriptionLabel.setBounds (titleCopy.removeFromTop (30));
-    buildTimestampLabel.setBounds (titleCopy);
-    pluginOnToggle.setBounds (header.removeFromRight (170).withHeight (34).withY (10));
+    auto header = getLocalBounds().reduced (ui (28), ui (8)).removeFromTop (ui (62));
+    titleLabel.setBounds (header.removeFromLeft (ui (184)));
+    auto titleCopy = header;
+    titleCopy.removeFromLeft (ui (24));
+    titleCopy.removeFromRight (pluginOnToggleWidth() + ui (12));
+    descriptionLabel.setBounds (titleCopy);
 
-    bounds.removeFromTop (8);
-    auto global = bounds.removeFromTop (45);
-    wetDryLabel.setBounds (global.removeFromLeft (85));
-    wetDryValue.setBounds (global.removeFromRight (58));
-    wetDrySlider.setBounds (global.removeFromLeft (230).reduced (4, 10));
-    dspLoadLabel.setBounds (global.removeFromRight (155));
-    bounds.removeFromTop (12);
+    auto headerTitleArea = getLocalBounds().reduced (ui (28), ui (8)).removeFromTop (ui (62));
+    headerTitleArea.removeFromLeft (ui (184) + ui (20));
+    headerTitleArea.removeFromRight (pluginOnToggleWidth() + ui (12));
+    buildTimestampLabel.setBounds (headerTitleArea.withY (
+        header.getY() + ui (54)).withHeight (ui (25)));
 
-    const auto gap = 10;
+    auto headerControls = header.removeFromRight (pluginOnToggleWidth());
+    pluginOnToggle.setBounds (headerControls.withY (
+        headerControls.getY() + (ui (62) - ui (34)) / 2).withHeight (ui (34)));
+
+    auto bounds = getLocalBounds().reduced (ui (20));
+    bounds.removeFromTop (ui (62));
+    auto global = bounds.removeFromTop (ui (72));
+    wetDryLabel.setBounds (global.removeFromLeft (ui (142)));
+    wetDryValue.setBounds (global.removeFromRight (ui (72)));
+    wetDrySlider.setBounds (global.reduced (ui (4), ui (4)));
+
+    bounds.removeFromTop (ui (3));
+    dspLoadLabel.setBounds (bounds.removeFromTop (ui (22)));
+    bounds.removeFromTop (ui (8));
+
+    const auto gap = ui (16);
     const auto stageWidth = (bounds.getWidth() - gap) / 2;
     for (int stage = 0; stage < 2; ++stage)
     {
@@ -328,14 +445,14 @@ void PkConvAudioProcessorEditor::resized()
         if (stage == 0)
             bounds.removeFromLeft (gap);
         stageGroups[static_cast<size_t> (stage)].setBounds (stageBounds);
-        auto inner = stageBounds.reduced (14, 28);
-        auto buttonRow = inner.removeFromTop (34);
-        loadButtons[static_cast<size_t> (stage)].setBounds (buttonRow.removeFromLeft (180));
-        buttonRow.removeFromLeft (8);
-        clearButtons[static_cast<size_t> (stage)].setBounds (buttonRow.removeFromLeft (120));
-        inner.removeFromTop (5);
-        filenameLabels[static_cast<size_t> (stage)].setBounds (inner.removeFromTop (24));
-        inner.removeFromTop (8);
+        auto inner = stageBounds.reduced (ui (14), ui (28));
+        auto buttonRow = inner.removeFromTop (ui (34));
+        loadButtons[static_cast<size_t> (stage)].setBounds (buttonRow.removeFromLeft (ui (130)));
+        buttonRow.removeFromLeft (ui (8));
+        clearButtons[static_cast<size_t> (stage)].setBounds (buttonRow.removeFromLeft (ui (120)));
+        inner.removeFromTop (ui (5));
+        filenameLabels[static_cast<size_t> (stage)].setBounds (inner.removeFromTop (ui (24)));
+        inner.removeFromTop (ui (8));
         waveforms[static_cast<size_t> (stage)]->setBounds (inner);
     }
 }
