@@ -3690,10 +3690,11 @@ const r = await tools.exec_command({cmd:"python3 -c 'import json; p=\"/Users/pet
 
 Completed the pkConv timestamp and waveform display changes in commit `e56c2497bbfc7d5a0a909fe6e3f28b349018af21`.
 
-- Build timestamp generation now refreshes on each build in Singapore time. The Release VST3 build completed; `BuildTimestamp.h` and the executable both contain `2026-12-14 14:46:12` SGT. The binary is arm64 and passes strict code-signature verification.
+- The Release target command `cmake --build build/arm64-release --config Release --target pkConv_VST3` succeeded (`Built target pkConv_VST3`). Timestamp generation refreshes on every build in Singapore time. `BuildTimestamp.h` and the executable both contain `2026-12-14 14:46:12` SGT. The binary is arm64 and passes strict code-signature verification.
 - Integer time-axis checks passed for 120 ms, one-minute, and one-hour kernels. CTest passed (1/1).
+- For GUI styling, I inspected `pkDist/PluginEditor.cpp` and `pkDist/PluginEditor.h` at revision `5caee0a5bc56590b6b10f0f14d4a4c6ae9494a2c`. The only layout differences retained are the two convolution stage panels and their separate waveform lanes.
 - Changed files: `AGENTS.md`, `CMakeLists.txt`, `cmake/UpdateBuildTimestamp.cmake`, `PluginEditor.cpp`, `PluginEditor.h`, `tests/ProcessorTests.cpp`, and `Codex_Handoff/CodexDialog0000.md`–`CodexDialog0005.md` (four content-preserving renames and the prior task archive).
-- Pushed `main` and tag `pkConv-0.1.1-macOS-arm64-e56c249`. The ZIP was built from that exact commit, passed archive integrity verification, and has SHA-256 `1f0400ade6b9fe9500d0832beed1f1c6f260e5179713bba2e988de42a9eb31b1`.
+- Pushed source commit `e56c2497bbfc7d5a0a909fe6e3f28b349018af21` to `main` and tag `pkConv-0.1.1-macOS-arm64-e56c249`. The ZIP was built from that exact commit, passed archive integrity verification, and has SHA-256 `1f0400ade6b9fe9500d0832beed1f1c6f260e5179713bba2e988de42a9eb31b1`.
 - Published [pkConv 0.1.1 for macOS arm64](https://github.com/PeteKellock/pkConv/releases/tag/pkConv-0.1.1-macOS-arm64-e56c249) at 2026-12-14 14:52:10 SGT.
 - Created and pushed [CodexDialog0006.md](</Volumes/PRIMARY/PRIMARY My Media/Sononaut/PKFX/_PKFX_AgentCoded/pkConv/Codex_Handoff/CodexDialog0006.md>) in a follow-up documentation commit on `main`; it was built from the actual session record. It preserves the full user prompt, recoverable progress, tool calls/results/errors, and this final response. Hidden reasoning is excluded; source records through 1158 are captured, with image binaries and non-user-facing system events omitted. Archive creation and verification occur after that source boundary.
 
