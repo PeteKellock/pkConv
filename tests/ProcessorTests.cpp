@@ -1,6 +1,7 @@
 #include "PluginEditor.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 
 namespace
@@ -190,16 +191,58 @@ void testWaveformUsesDecodedFileLevel()
 
     const auto display = processor.getKernelDisplayData (0);
     auto displayedPeak = 0.0f;
-    for (size_t i = 0; i < display.waveform[0].minimum.size(); ++i)
-        displayedPeak = juce::jmax (displayedPeak,
-            juce::jmax (std::abs (display.waveform[0].minimum[i]),
-                        std::abs (display.waveform[0].maximum[i])));
+    check (display.waveform != nullptr
+           && display.waveform->channels[0].samples.size() == static_cast<size_t> (lowLevelKernel.getNumSamples()),
+           "waveform display retains every decoded source sample");
+    if (display.waveform != nullptr)
+        for (const auto sample : display.waveform->channels[0].samples)
+            displayedPeak = juce::jmax (displayedPeak, std::abs (sample));
 
     check (std::abs (displayedPeak - 0.125f) < 1.0e-6f,
            "waveform extent matches the decoded source peak before DSP normalization");
     check (std::abs (display.maxChannelEnergy - 1.0) < 1.0e-4
            && std::abs (display.durationSeconds - 4096.0 / 48000.0) < 1.0e-12,
            "DSP kernel normalization remains separate while waveform duration follows the source file");
+}
+
+bool renderWaveformReviewImage (const juce::File& file, const juce::String& outputName)
+{
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+    processor.loadKernelFile (0, file);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (0).filename == file.getFileName(); });
+    const auto display = processor.getKernelDisplayData (0);
+    if (display.filename != file.getFileName() || display.waveform == nullptr)
+        return false;
+
+    KernelWaveform waveform ("Kernel 1", 0);
+    waveform.setSize (700, 510);
+    waveform.setData (display);
+    juce::Image image (juce::Image::ARGB, 700, 510, true);
+    juce::Graphics graphics (image);
+    waveform.paint (graphics);
+
+    auto folder = outputFolder().getChildFile ("waveform-review");
+    if (! folder.createDirectory())
+        return false;
+    auto stream = folder.getChildFile (outputName).createOutputStream();
+    if (stream == nullptr)
+        return false;
+    juce::PNGImageFormat png;
+    return png.writeImageToStream (image, *stream);
+}
+
+void testWaveformScreenshotReferences()
+{
+    const auto* goosePath = std::getenv ("PKCONV_REVIEW_GOOSE");
+    const auto* harvardPath = std::getenv ("PKCONV_REVIEW_HARVARD");
+    if (goosePath == nullptr || harvardPath == nullptr)
+        return;
+
+    check (renderWaveformReviewImage (juce::File (goosePath), "Goose-ribbon_N.png"),
+           "renders Goose-ribbon_N.wav for visual comparison");
+    check (renderWaveformReviewImage (juce::File (harvardPath), "Harvard Standard-dynamic_N.png"),
+           "renders Harvard Standard-dynamic_N.wav for visual comparison");
 }
 
 void testIndependentStagesAndSerialConvolution()
@@ -321,8 +364,10 @@ void testReplacementStressAndWaveforms()
     data.sampleRate = 48000.0;
     data.channelCount = 1;
     data.durationSeconds = 0.001;
-    data.waveform[0].minimum.assign (512, -0.2f);
-    data.waveform[0].maximum.assign (512, 0.2f);
+    auto waveformData = std::make_shared<PkConvAudioProcessor::WaveformData>();
+    waveformData->channels[0].samples.assign (512, -0.2f);
+    waveformData->channels[0].samples[256] = 0.2f;
+    data.waveform = waveformData;
     waveform.setSize (540, 260);
     juce::Image image (juce::Image::ARGB, 540, 260, true);
     juce::Graphics graphics (image);
@@ -330,11 +375,13 @@ void testReplacementStressAndWaveforms()
     waveform.paint (graphics);
     data.channelCount = 2;
     data.durationSeconds = 30.0;
-    data.waveform[1].minimum.assign (512, -0.1f);
-    data.waveform[1].maximum.assign (512, 0.1f);
+    auto stereoWaveformData = std::make_shared<PkConvAudioProcessor::WaveformData> (*waveformData);
+    stereoWaveformData->channels[1].samples.assign (512, -0.1f);
+    stereoWaveformData->channels[1].samples[256] = 0.1f;
+    data.waveform = stereoWaveformData;
     waveform.setData (data);
     waveform.paint (graphics);
-    check (data.durationSeconds == 30.0 && data.waveform[1].minimum.size() == 512,
+    check (data.durationSeconds == 30.0 && data.waveform->channels[1].samples.size() == 512,
            "waveform painting handles short mono and long stereo time axes");
 
     PkConvAudioProcessor editorProcessor;
@@ -469,6 +516,7 @@ int main()
     testFileLoadingAndFailurePreservation();
     testSilentKernelAndStateRoundTrip();
     testWaveformUsesDecodedFileLevel();
+    testWaveformScreenshotReferences();
     testIndependentStagesAndSerialConvolution();
     testMonoHostWithStereoKernel();
     testReplacementStressAndWaveforms();

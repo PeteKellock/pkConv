@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace
@@ -246,6 +247,14 @@ KernelWaveform::KernelWaveform (juce::String titleIn, int stageIn)
 
 void KernelWaveform::setData (PkConvAudioProcessor::KernelDisplayData dataIn)
 {
+    if (data.waveform == dataIn.waveform
+        && std::abs (data.durationSeconds - dataIn.durationSeconds) < 1.0e-12
+        && data.channelCount == dataIn.channelCount)
+    {
+        data = std::move (dataIn);
+        return;
+    }
+
     data = std::move (dataIn);
     repaint();
 }
@@ -294,6 +303,9 @@ void KernelWaveform::paint (juce::Graphics& g)
         g.drawText (tick.label, labelArea, tick.justification);
     }
 
+    const juce::Graphics::ScopedSaveState savedState (g);
+    g.reduceClipRegion (plot);
+
     for (int channel = 0; channel < laneCount; ++channel)
     {
         const auto laneY = plot.getY() + channel * laneHeight;
@@ -305,20 +317,79 @@ void KernelWaveform::paint (juce::Graphics& g)
         const auto centreY = lane.getCentreY();
         g.setColour (borderColour.withAlpha (0.7f));
         g.drawHorizontalLine (juce::roundToInt (centreY), lane.getX(), lane.getRight());
-        const auto& wave = data.waveform[static_cast<size_t> (channel)];
-        if (wave.minimum.empty() || wave.maximum.empty())
+        if (data.waveform == nullptr)
             continue;
+
+        const auto& samples = data.waveform->channels[static_cast<size_t> (channel)].samples;
+        if (samples.empty())
+            continue;
+
         g.setColour (accentColour);
-        for (size_t point = 0; point < wave.minimum.size(); ++point)
+        const auto sampleCount = samples.size();
+        const auto sampleY = [&] (float sample)
         {
-            const auto x = lane.getX() + static_cast<float> (point)
-                * (lane.getWidth() - 1.0f) / static_cast<float> (wave.minimum.size() - 1);
-            const auto minimum = juce::jlimit (-1.0f, 1.0f, wave.minimum[point]);
-            const auto maximum = juce::jlimit (-1.0f, 1.0f, wave.maximum[point]);
-            const auto minY = centreY - minimum * (lane.getHeight() * 0.5f);
-            const auto maxY = centreY - maximum * (lane.getHeight() * 0.5f);
-            g.drawVerticalLine (juce::roundToInt (x), juce::jmin (minY, maxY), juce::jmax (minY, maxY));
+            return centreY - juce::jlimit (-1.0f, 1.0f, sample) * (lane.getHeight() * 0.5f);
+        };
+
+        if (sampleCount <= static_cast<size_t> (plotWidth))
+        {
+            const auto xForSample = [&] (size_t sample)
+            {
+                const auto position = sampleCount <= 1 || plotWidth <= 1 ? 0.0
+                    : static_cast<double> (sample) * static_cast<double> (plotWidth - 1)
+                        / static_cast<double> (sampleCount - 1);
+                return lane.getX() + static_cast<float> (position);
+            };
+
+            if (sampleCount == 1)
+            {
+                const auto x = xForSample (0);
+                g.drawLine (x, sampleY (samples.front()), x + 1.0f, sampleY (samples.front()), ui (1.2f));
+            }
+            else
+            {
+                juce::Path trace;
+                trace.startNewSubPath (xForSample (0), sampleY (samples.front()));
+                for (size_t sample = 1; sample < sampleCount; ++sample)
+                    trace.lineTo (xForSample (sample), sampleY (samples[sample]));
+                g.strokePath (trace, juce::PathStrokeType (ui (1.2f)));
+            }
+            continue;
         }
+
+        juce::Path envelope;
+        std::vector<float> minimumForColumn;
+        minimumForColumn.reserve (static_cast<size_t> (plotWidth));
+        for (int column = 0; column < plotWidth; ++column)
+        {
+            const auto begin = static_cast<size_t> (column) * sampleCount
+                / static_cast<size_t> (plotWidth);
+            const auto end = juce::jmin (sampleCount, juce::jmax (begin + 1,
+                static_cast<size_t> (column + 1) * sampleCount / static_cast<size_t> (plotWidth)));
+            auto minimum = std::numeric_limits<float>::max();
+            auto maximum = std::numeric_limits<float>::lowest();
+            for (auto sample = begin; sample < end; ++sample)
+            {
+                minimum = std::min (minimum, samples[sample]);
+                maximum = std::max (maximum, samples[sample]);
+            }
+            minimumForColumn.push_back (minimum);
+
+            const auto x = lane.getX() + static_cast<float> (column);
+            if (column == 0)
+                envelope.startNewSubPath (x, sampleY (maximum));
+            else
+                envelope.lineTo (x, sampleY (maximum));
+        }
+
+        for (int column = plotWidth - 1; column >= 0; --column)
+        {
+            const auto x = lane.getX() + static_cast<float> (column);
+            envelope.lineTo (x, sampleY (minimumForColumn[static_cast<size_t> (column)]));
+        }
+
+        envelope.closeSubPath();
+        g.fillPath (envelope);
     }
 }
 

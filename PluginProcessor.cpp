@@ -5,12 +5,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <limits>
 
 namespace
 {
 constexpr auto stateMagic = "PKCONV_STATE_1";
-constexpr int waveformPointCount = 512;
 constexpr std::int64_t maximumKernelFloatSamples = 12 * 1024 * 1024;
 constexpr double minimumKernelRate = 1000.0;
 constexpr double maximumKernelRate = 768000.0;
@@ -71,42 +69,22 @@ double normaliseUnitEnergy (juce::AudioBuffer<float>& buffer)
     return energy;
 }
 
-void makeWaveform (const juce::AudioBuffer<float>& buffer,
-                   std::array<PkConvAudioProcessor::WaveformChannel, 2>& result)
+std::shared_ptr<const PkConvAudioProcessor::WaveformData> makeWaveform (
+    const juce::AudioBuffer<float>& buffer)
 {
-    for (auto& channel : result)
-    {
-        channel.minimum.clear();
-        channel.maximum.clear();
-    }
     if (buffer.getNumSamples() <= 0)
-        return;
+        return {};
+
+    auto result = std::make_shared<PkConvAudioProcessor::WaveformData>();
 
     for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
     {
-        auto& wave = result[static_cast<size_t> (channel)];
-        wave.minimum.resize (waveformPointCount);
-        wave.maximum.resize (waveformPointCount);
+        auto& wave = result->channels[static_cast<size_t> (channel)].samples;
         const auto* samples = buffer.getReadPointer (channel);
-        for (int point = 0; point < waveformPointCount; ++point)
-        {
-            const auto begin = static_cast<int> (
-                static_cast<std::int64_t> (point) * buffer.getNumSamples() / waveformPointCount);
-            const auto end = juce::jmax (begin + 1, static_cast<int> (
-                static_cast<std::int64_t> (point + 1) * buffer.getNumSamples() / waveformPointCount));
-            auto minimum = std::numeric_limits<float>::max();
-            auto maximum = std::numeric_limits<float>::lowest();
-            for (auto sample = begin; sample < juce::jmin (end, buffer.getNumSamples()); ++sample)
-            {
-                minimum = std::min (minimum, samples[sample]);
-                maximum = std::max (maximum, samples[sample]);
-            }
-            if (minimum > maximum)
-                minimum = maximum = 0.0f;
-            wave.minimum[static_cast<size_t> (point)] = minimum;
-            wave.maximum[static_cast<size_t> (point)] = maximum;
-        }
+        wave.assign (samples, samples + buffer.getNumSamples());
     }
+
+    return result;
 }
 
 bool acceptedExtension (const juce::File& file)
@@ -272,13 +250,6 @@ private:
                 return;
             }
             filename = request.file.getFileName();
-            payload->decodedFileDisplay.filename = filename;
-            payload->decodedFileDisplay.sampleRate = sourceRate;
-            payload->decodedFileDisplay.channelCount = payload->samples.getNumChannels();
-            payload->decodedFileDisplay.durationSeconds = sourceRate > 0.0
-                ? static_cast<double> (payload->samples.getNumSamples()) / sourceRate : 0.0;
-            makeWaveform (payload->samples, payload->decodedFileDisplay.waveform);
-            payload->hasDecodedFileDisplay = true;
         }
         else
         {
@@ -291,6 +262,18 @@ private:
                 payload->samples.setSize (1, 1);
                 payload->samples.setSample (0, 0, 1.0f);
             }
+        }
+
+        if (! payload->clear)
+        {
+            auto& display = payload->decodedFileDisplay;
+            display.filename = filename;
+            display.sampleRate = sourceRate;
+            display.channelCount = payload->samples.getNumChannels();
+            display.durationSeconds = sourceRate > 0.0
+                ? static_cast<double> (payload->samples.getNumSamples()) / sourceRate : 0.0;
+            display.waveform = makeWaveform (payload->samples);
+            payload->hasDecodedFileDisplay = true;
         }
 
         {
@@ -754,7 +737,7 @@ void PkConvAudioProcessor::updateSnapshotFromPayload (const InstallPayload& payl
         display.channelCount = snapshot.samples.getNumChannels();
         display.durationSeconds = display.channelCount > 0 && snapshot.sampleRate > 0.0
             ? static_cast<double> (snapshot.samples.getNumSamples()) / snapshot.sampleRate : 0.0;
-        makeWaveform (snapshot.samples, display.waveform);
+        display.waveform = makeWaveform (snapshot.samples);
     }
     display.maxChannelEnergy = snapshot.maxChannelEnergy;
 

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -15,8 +16,12 @@ class PkConvAudioProcessor final : public juce::AudioProcessor
 public:
     struct WaveformChannel
     {
-        std::vector<float> minimum;
-        std::vector<float> maximum;
+        std::vector<float> samples;
+    };
+
+    struct WaveformData
+    {
+        std::array<WaveformChannel, 2> channels;
     };
 
     struct KernelDisplayData
@@ -26,7 +31,7 @@ public:
         double durationSeconds = 0.0;
         int channelCount = 0;
         double maxChannelEnergy = 0.0;
-        std::array<WaveformChannel, 2> waveform;
+        std::shared_ptr<const WaveformData> waveform;
     };
 
     PkConvAudioProcessor();
