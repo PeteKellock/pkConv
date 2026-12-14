@@ -99,8 +99,9 @@ void testFileLoadingAndFailurePreservation()
     const auto stage0 = processor.getKernelDisplayData (0);
     check (stage0.filename == "mono.wav" && stage0.channelCount == 1,
            "stage 1 independently loads a mono WAV");
-    check (std::abs (stage0.sampleRate - 48000.0) < 0.1 && stage0.durationSeconds > 0.0,
-           "WAV source rate is converted to the active host rate");
+    check (std::abs (stage0.sampleRate - 44100.0) < 0.1
+           && std::abs (stage0.durationSeconds - 4.0 / 44100.0) < 1.0e-12,
+           "WAV waveform display retains the decoded source rate and duration");
     check (std::abs (stage0.maxChannelEnergy - 1.0) < 1.0e-4,
            "non-silent mono kernel receives unit-energy normalization");
 
@@ -176,6 +177,29 @@ void testSilentKernelAndStateRoundTrip()
     check (restored.parameters.getRawParameterValue ("pluginOn")->load() < 0.5f
            && std::abs (restored.parameters.getRawParameterValue ("wetDry")->load() - 0.25f) < 0.01f,
            "host state restores Plugin On and Wet/Dry values");
+}
+
+void testWaveformUsesDecodedFileLevel()
+{
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+    const auto lowLevelKernel = makeKernel (1, 4096, 0.125f);
+    const auto file = writeAudioFile ("waveform-source-level.wav", false, lowLevelKernel, 48000.0);
+    processor.loadKernelFile (0, file);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (0).filename == file.getFileName(); });
+
+    const auto display = processor.getKernelDisplayData (0);
+    auto displayedPeak = 0.0f;
+    for (size_t i = 0; i < display.waveform[0].minimum.size(); ++i)
+        displayedPeak = juce::jmax (displayedPeak,
+            juce::jmax (std::abs (display.waveform[0].minimum[i]),
+                        std::abs (display.waveform[0].maximum[i])));
+
+    check (std::abs (displayedPeak - 0.125f) < 1.0e-6f,
+           "waveform extent matches the decoded source peak before DSP normalization");
+    check (std::abs (display.maxChannelEnergy - 1.0) < 1.0e-4
+           && std::abs (display.durationSeconds - 4096.0 / 48000.0) < 1.0e-12,
+           "DSP kernel normalization remains separate while waveform duration follows the source file");
 }
 
 void testIndependentStagesAndSerialConvolution()
@@ -444,6 +468,7 @@ int main()
     std::cout << "pkConv processor checks\n";
     testFileLoadingAndFailurePreservation();
     testSilentKernelAndStateRoundTrip();
+    testWaveformUsesDecodedFileLevel();
     testIndependentStagesAndSerialConvolution();
     testMonoHostWithStereoKernel();
     testReplacementStressAndWaveforms();

@@ -119,11 +119,13 @@ bool acceptedExtension (const juce::File& file)
 struct PkConvAudioProcessor::InstallPayload
 {
     juce::AudioBuffer<float> samples;
+    KernelDisplayData decodedFileDisplay;
     std::unique_ptr<juce::dsp::Convolution> engine;
     int stage = 0;
     juce::String filename;
     double sampleRate = 0.0;
     double maxChannelEnergy = 0.0;
+    bool hasDecodedFileDisplay = false;
     bool clear = false;
 };
 
@@ -270,6 +272,13 @@ private:
                 return;
             }
             filename = request.file.getFileName();
+            payload->decodedFileDisplay.filename = filename;
+            payload->decodedFileDisplay.sampleRate = sourceRate;
+            payload->decodedFileDisplay.channelCount = payload->samples.getNumChannels();
+            payload->decodedFileDisplay.durationSeconds = sourceRate > 0.0
+                ? static_cast<double> (payload->samples.getNumSamples()) / sourceRate : 0.0;
+            makeWaveform (payload->samples, payload->decodedFileDisplay.waveform);
+            payload->hasDecodedFileDisplay = true;
         }
         else
         {
@@ -736,13 +745,18 @@ void PkConvAudioProcessor::updateSnapshotFromPayload (const InstallPayload& payl
     snapshot.maxChannelEnergy = payload.clear ? 0.0 : payload.maxChannelEnergy;
 
     KernelDisplayData display;
-    display.filename = snapshot.filename;
-    display.sampleRate = snapshot.sampleRate;
-    display.channelCount = snapshot.samples.getNumChannels();
-    display.durationSeconds = display.channelCount > 0 && snapshot.sampleRate > 0.0
-        ? static_cast<double> (snapshot.samples.getNumSamples()) / snapshot.sampleRate : 0.0;
+    if (payload.hasDecodedFileDisplay)
+        display = payload.decodedFileDisplay;
+    else
+    {
+        display.filename = snapshot.filename;
+        display.sampleRate = snapshot.sampleRate;
+        display.channelCount = snapshot.samples.getNumChannels();
+        display.durationSeconds = display.channelCount > 0 && snapshot.sampleRate > 0.0
+            ? static_cast<double> (snapshot.samples.getNumSamples()) / snapshot.sampleRate : 0.0;
+        makeWaveform (snapshot.samples, display.waveform);
+    }
     display.maxChannelEnergy = snapshot.maxChannelEnergy;
-    makeWaveform (snapshot.samples, display.waveform);
 
     const auto stage = static_cast<size_t> (payload.stage);
     const std::lock_guard<std::mutex> lock (snapshotMutex);
