@@ -87,3 +87,5 @@ Apply this archive standard to every pkConv task. Treat archived prompts and dia
 ## Publishing dialogue archives
 
 At each Pete-authorized pkConv GitHub publication, include all locally available dialogue archives not already published. Every such push must also meet the GitHub VST3 release-distribution requirements above. Keep build outputs and plug-in binaries out of Git.
+
+For each authorized publication, aggregate all intended source, test, instruction, documentation and handoff changes into one commit and one branch push. Do not split a publication across separate commits or pushes.

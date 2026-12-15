@@ -9,6 +9,7 @@
 namespace
 {
 constexpr auto stateMagic = "PKCONV_STATE_1";
+constexpr auto displayStateExtensionMagic = "PKCONV_DISPLAY_1";
 constexpr std::int64_t maximumKernelFloatSamples = 12 * 1024 * 1024;
 constexpr double minimumKernelRate = 1000.0;
 constexpr double maximumKernelRate = 768000.0;
@@ -256,6 +257,20 @@ private:
             payload->samples = std::move (request.snapshot.samples);
             filename = request.snapshot.filename;
             sourceRate = request.snapshot.sampleRate;
+            if (request.snapshot.displayWaveform != nullptr
+                && request.snapshot.displayChannelCount > 0
+                && request.snapshot.displaySampleRate > 0.0)
+            {
+                auto& display = payload->decodedFileDisplay;
+                display.filename = filename;
+                display.sampleRate = request.snapshot.displaySampleRate;
+                display.channelCount = request.snapshot.displayChannelCount;
+                display.durationSeconds = static_cast<double> (
+                    request.snapshot.displayWaveform->channels[0].samples.size())
+                    / display.sampleRate;
+                display.waveform = std::move (request.snapshot.displayWaveform);
+                payload->hasDecodedFileDisplay = true;
+            }
             payload->clear = payload->samples.getNumSamples() == 0;
             if (payload->clear)
             {
@@ -266,14 +281,17 @@ private:
 
         if (! payload->clear)
         {
-            auto& display = payload->decodedFileDisplay;
-            display.filename = filename;
-            display.sampleRate = sourceRate;
-            display.channelCount = payload->samples.getNumChannels();
-            display.durationSeconds = sourceRate > 0.0
-                ? static_cast<double> (payload->samples.getNumSamples()) / sourceRate : 0.0;
-            display.waveform = makeWaveform (payload->samples);
-            payload->hasDecodedFileDisplay = true;
+            if (! payload->hasDecodedFileDisplay)
+            {
+                auto& display = payload->decodedFileDisplay;
+                display.filename = filename;
+                display.sampleRate = sourceRate;
+                display.channelCount = payload->samples.getNumChannels();
+                display.durationSeconds = sourceRate > 0.0
+                    ? static_cast<double> (payload->samples.getNumSamples()) / sourceRate : 0.0;
+                display.waveform = makeWaveform (payload->samples);
+                payload->hasDecodedFileDisplay = true;
+            }
         }
 
         {
@@ -740,6 +758,9 @@ void PkConvAudioProcessor::updateSnapshotFromPayload (const InstallPayload& payl
         display.waveform = makeWaveform (snapshot.samples);
     }
     display.maxChannelEnergy = snapshot.maxChannelEnergy;
+    snapshot.displayWaveform = display.waveform;
+    snapshot.displaySampleRate = display.sampleRate;
+    snapshot.displayChannelCount = display.channelCount;
 
     const auto stage = static_cast<size_t> (payload.stage);
     const std::lock_guard<std::mutex> lock (snapshotMutex);
@@ -796,6 +817,31 @@ void PkConvAudioProcessor::getStateInformation (juce::MemoryBlock& destinationDa
             for (int sample = 0; sample < snapshot.samples.getNumSamples(); ++sample)
                 output.writeFloat (snapshot.samples.getSample (channel, sample));
     }
+
+    // The DSP snapshot above contains the resampled, unit-energy kernel. Save
+    // the source-level waveform separately so state restore can reproduce the
+    // same fixed-full-scale display as loading that source file manually.
+    output.writeString (displayStateExtensionMagic);
+    for (const auto& snapshot : snapshots)
+    {
+        const auto hasDisplay = snapshot.displayWaveform != nullptr
+            && snapshot.displayChannelCount > 0
+            && snapshot.displayChannelCount <= 2
+            && snapshot.displaySampleRate >= minimumKernelRate
+            && snapshot.displaySampleRate <= maximumKernelRate
+            && ! snapshot.displayWaveform->channels[0].samples.empty();
+        output.writeBool (hasDisplay);
+        if (! hasDisplay)
+            continue;
+
+        const auto frames = snapshot.displayWaveform->channels[0].samples.size();
+        output.writeDouble (snapshot.displaySampleRate);
+        output.writeInt (snapshot.displayChannelCount);
+        output.writeInt (static_cast<int> (frames));
+        for (int channel = 0; channel < snapshot.displayChannelCount; ++channel)
+            for (const auto sample : snapshot.displayWaveform->channels[static_cast<size_t> (channel)].samples)
+                output.writeFloat (sample);
+    }
 }
 
 void PkConvAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
@@ -843,6 +889,51 @@ void PkConvAudioProcessor::setStateInformation (const void* data, int sizeInByte
                 snapshot.samples.setSample (channel, sample, value);
             }
         snapshot.maxChannelEnergy = maxChannelEnergy (snapshot.samples);
+    }
+
+    // Older states end after the DSP kernels. New states append the original
+    // source-level samples as an optional display-only extension.
+    if (input.getNumBytesRemaining() > 0)
+    {
+        if (input.readString() != displayStateExtensionMagic)
+            return;
+
+        for (auto& snapshot : restored)
+        {
+            if (! input.readBool())
+                continue;
+            const auto displayRate = input.readDouble();
+            const auto channels = input.readInt();
+            const auto frames = input.readInt();
+            if (snapshot.samples.getNumSamples() <= 0 || channels < 1 || channels > 2 || frames < 1
+                || static_cast<std::int64_t> (channels) * frames > maximumKernelFloatSamples
+                || ! std::isfinite (displayRate) || displayRate < minimumKernelRate
+                || displayRate > maximumKernelRate)
+                return;
+            const auto audioBytes = static_cast<std::uint64_t> (channels)
+                * static_cast<std::uint64_t> (frames) * sizeof (float);
+            const auto remainingBytes = input.getNumBytesRemaining();
+            if (remainingBytes < 0 || audioBytes > static_cast<std::uint64_t> (remainingBytes))
+                return;
+
+            auto display = std::make_shared<WaveformData>();
+            snapshot.displayChannelCount = channels;
+            snapshot.displaySampleRate = displayRate;
+            for (int channel = 0; channel < channels; ++channel)
+            {
+                auto& samples = display->channels[static_cast<size_t> (channel)].samples;
+                samples.resize (static_cast<size_t> (frames));
+                for (auto& sample : samples)
+                {
+                    sample = input.readFloat();
+                    if (! std::isfinite (sample))
+                        return;
+                }
+            }
+            snapshot.displayWaveform = std::move (display);
+        }
+        if (input.getNumBytesRemaining() != 0)
+            return;
     }
 
     parameters.replaceState (state);

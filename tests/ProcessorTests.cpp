@@ -54,6 +54,15 @@ juce::AudioBuffer<float> makeKernel (int channels, int frames, float impulse = 1
     return buffer;
 }
 
+juce::AudioBuffer<float> makeConstantKernel (int channels, int frames, float amplitude)
+{
+    juce::AudioBuffer<float> buffer (channels, frames);
+    for (int channel = 0; channel < channels; ++channel)
+        for (int sample = 0; sample < frames; ++sample)
+            buffer.setSample (channel, sample, amplitude * (channel == 0 ? 1.0f : 0.5f));
+    return buffer;
+}
+
 juce::AudioBuffer<float> makeTwoTapKernel (float secondTap)
 {
     juce::AudioBuffer<float> buffer (1, 2);
@@ -83,6 +92,47 @@ void runUntil (PkConvAudioProcessor& processor, const std::function<bool()>& rea
             processor.processBlock (silence, midi);
             juce::Thread::sleep (2);
         }
+}
+
+bool sameWaveformData (const PkConvAudioProcessor::KernelDisplayData& first,
+                       const PkConvAudioProcessor::KernelDisplayData& second)
+{
+    if (std::abs (first.sampleRate - second.sampleRate) > 1.0e-12
+        || std::abs (first.durationSeconds - second.durationSeconds) > 1.0e-12
+        || first.channelCount != second.channelCount || first.waveform == nullptr
+        || second.waveform == nullptr)
+        return false;
+
+    for (int channel = 0; channel < first.channelCount; ++channel)
+        if (first.waveform->channels[static_cast<size_t> (channel)].samples
+            != second.waveform->channels[static_cast<size_t> (channel)].samples)
+            return false;
+    return true;
+}
+
+juce::Image renderWaveform (const PkConvAudioProcessor::KernelDisplayData& data)
+{
+    KernelWaveform component ("Kernel", 0);
+    component.setSize (700, 300);
+    component.setData (data);
+    juce::Image image (juce::Image::ARGB, 700, 300, true);
+    juce::Graphics graphics (image);
+    component.paint (graphics);
+    return image;
+}
+
+bool sameImage (const juce::Image& first, const juce::Image& second)
+{
+    if (first.getWidth() != second.getWidth() || first.getHeight() != second.getHeight())
+        return false;
+
+    juce::Image::BitmapData firstPixels (first, juce::Image::BitmapData::readOnly);
+    juce::Image::BitmapData secondPixels (second, juce::Image::BitmapData::readOnly);
+    for (int y = 0; y < first.getHeight(); ++y)
+        for (int x = 0; x < first.getWidth(); ++x)
+            if (firstPixels.getPixelColour (x, y) != secondPixels.getPixelColour (x, y))
+                return false;
+    return true;
 }
 
 void testFileLoadingAndFailurePreservation()
@@ -132,9 +182,9 @@ void testSilentKernelAndStateRoundTrip()
 {
     PkConvAudioProcessor source;
     source.prepareToPlay (48000.0, 512);
-    auto signal = makeKernel (2, 16);
+    auto signal = makeConstantKernel (2, 16, 0.5f);
     auto fileA = writeAudioFile ("state-one.wav", false, signal, 48000.0);
-    auto fileB = writeAudioFile ("state-two.aif", true, makeKernel (1, 16, 0.5f), 48000.0);
+    auto fileB = writeAudioFile ("state-two.aif", true, makeConstantKernel (1, 16, 0.75f), 48000.0);
     source.loadKernelFile (0, fileA);
     source.loadKernelFile (1, fileB);
     runUntil (source, [&] { return source.getKernelDisplayData (0).channelCount == 2
@@ -160,6 +210,14 @@ void testSilentKernelAndStateRoundTrip()
 
     source.loadKernelFile (0, fileA);
     runUntil (source, [&] { return source.getKernelDisplayData (0).filename == "state-one.wav"; });
+    const auto manualStage0 = source.getKernelDisplayData (0);
+    const auto manualStage1 = source.getKernelDisplayData (1);
+    check (manualStage0.waveform != nullptr && manualStage1.waveform != nullptr
+           && ! manualStage0.waveform->channels[0].samples.empty()
+           && ! manualStage1.waveform->channels[0].samples.empty()
+           && std::abs (manualStage0.waveform->channels[0].samples.front() - 0.5f) < 1.0e-6f
+           && std::abs (manualStage1.waveform->channels[0].samples.front() - 0.75f) < 1.0e-6f,
+           "state regression kernels retain high source amplitudes that DSP normalization lowers");
     source.parameters.getParameter ("pluginOn")->setValueNotifyingHost (0.0f);
     source.parameters.getParameter ("wetDry")->setValueNotifyingHost (0.25f);
     juce::MemoryBlock state;
@@ -172,9 +230,19 @@ void testSilentKernelAndStateRoundTrip()
     restored.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
     runUntil (restored, [&] { return restored.getKernelDisplayData (0).filename == "state-one.wav"
                                    && restored.getKernelDisplayData (1).filename == "state-two.aif"; });
+    auto editor = std::unique_ptr<juce::AudioProcessorEditor> (restored.createEditor());
+    const auto restoredStage0 = restored.getKernelDisplayData (0);
+    const auto restoredStage1 = restored.getKernelDisplayData (1);
     check (restored.getKernelDisplayData (0).channelCount == 2
            && restored.getKernelDisplayData (1).channelCount == 1,
            "host state embeds and restores both active kernels without their source files");
+    check (sameWaveformData (manualStage0, restoredStage0)
+           && sameWaveformData (manualStage1, restoredStage1),
+           "restored waveform samples, rates, and durations exactly match manual file loading");
+    check (sameImage (renderWaveform (manualStage0), renderWaveform (restoredStage0))
+           && sameImage (renderWaveform (manualStage1), renderWaveform (restoredStage1)),
+           "waveforms rendered after editor creation exactly match manual-load appearance");
+    check (editor != nullptr, "editor can be created after asynchronous state restoration completes");
     check (restored.parameters.getRawParameterValue ("pluginOn")->load() < 0.5f
            && std::abs (restored.parameters.getRawParameterValue ("wetDry")->load() - 0.25f) < 0.01f,
            "host state restores Plugin On and Wet/Dry values");

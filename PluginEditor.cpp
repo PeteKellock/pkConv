@@ -444,6 +444,8 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
     setResizable (true, true);
     setResizeLimits (1080, 624, 1440, 840);
     setSize (1248, 660);
+    updateStageDisplay (0);
+    updateStageDisplay (1);
     startTimerHz (20);
 }
 

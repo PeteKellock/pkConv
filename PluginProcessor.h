@@ -74,6 +74,9 @@ private:
         juce::String filename;
         double sampleRate = 0.0;
         double maxChannelEnergy = 0.0;
+        std::shared_ptr<const WaveformData> displayWaveform;
+        double displaySampleRate = 0.0;
+        int displayChannelCount = 0;
     };
 
     struct InstallPayload;
