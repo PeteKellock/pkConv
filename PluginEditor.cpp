@@ -162,7 +162,8 @@ void PkConvLookAndFeel::drawButtonBackground (juce::Graphics& g, juce::Button& b
     const auto bounds = button.getLocalBounds().toFloat().reduced (ui (1.0f));
     g.setColour (colour);
     g.fillRoundedRectangle (bounds, ui (7.0f));
-    g.setColour (juce::Colour (0xff686c71));
+    g.setColour (juce::Colour (0xff686c71).withMultipliedAlpha (
+        button.isEnabled() ? 1.0f : 0.45f));
     g.drawRoundedRectangle (bounds, ui (7.0f), ui (1.0f));
 }
 
@@ -224,17 +225,18 @@ void PkConvLookAndFeel::drawLinearSlider (juce::Graphics& g, int x, int y, int w
     const auto right = static_cast<float> (x + width) - 2.0f;
     const auto thumbX = juce::jlimit (left, right, sliderPosition);
     const auto trackHeight = std::max (4.0f, ui (6.0f));
-    g.setColour (slider.findColour (juce::Slider::backgroundColourId));
+    const auto enabledAlpha = slider.isEnabled() ? 1.0f : 0.38f;
+    g.setColour (slider.findColour (juce::Slider::backgroundColourId).withMultipliedAlpha (enabledAlpha));
     g.fillRoundedRectangle (left, centreY - trackHeight * 0.5f, right - left,
                             trackHeight, trackHeight * 0.5f);
-    g.setColour (slider.findColour (juce::Slider::trackColourId));
+    g.setColour (slider.findColour (juce::Slider::trackColourId).withMultipliedAlpha (enabledAlpha));
     g.fillRoundedRectangle (left, centreY - trackHeight * 0.5f,
                             juce::jmax (0.0f, thumbX - left), trackHeight, trackHeight * 0.5f);
-    g.setColour (juce::Colour (0xffbfc4ca));
+    g.setColour (juce::Colour (0xffbfc4ca).withMultipliedAlpha (enabledAlpha));
     g.fillEllipse (thumbX - thumbDiameter * 0.5f + ui (0.7f),
                    centreY - thumbDiameter * 0.5f + ui (1.0f),
                    thumbDiameter, thumbDiameter);
-    g.setColour (slider.findColour (juce::Slider::thumbColourId));
+    g.setColour (slider.findColour (juce::Slider::thumbColourId).withMultipliedAlpha (enabledAlpha));
     g.fillEllipse (thumbX - thumbDiameter * 0.5f, centreY - thumbDiameter * 0.5f,
                    thumbDiameter, thumbDiameter);
 }
@@ -440,6 +442,78 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
         addAndMakeVisible (filenameLabels[i]);
         waveforms[i] = std::make_unique<KernelWaveform> ("Kernel " + juce::String (stage + 1), stage);
         addAndMakeVisible (*waveforms[i]);
+
+        configureLabel (convolutionTypeLabels[i], "Convolution Type", 20.0f);
+        convolutionTypeLabels[i].setJustificationType (juce::Justification::centred);
+        addAndMakeVisible (convolutionTypeLabels[i]);
+
+        const std::array<juce::String, 2> modeNames { "Static", "Dynamic" };
+        const std::array<juce::String, 2> movementNames { "Linear", "Random" };
+        for (int option = 0; option < 2; ++option)
+        {
+            auto& modeButton = convolutionTypeButtons[i][static_cast<size_t> (option)];
+            modeButton.setButtonText (modeNames[static_cast<size_t> (option)]);
+            modeButton.setName ("convolutionType" + juce::String (stage + 1)
+                                + modeNames[static_cast<size_t> (option)]);
+            modeButton.setClickingTogglesState (true);
+            modeButton.setRadioGroupId (1 + stage);
+            modeButton.setToggleState (option == 1, juce::dontSendNotification);
+            modeButton.onClick = [this, stage] { updateDynamicControls (stage); };
+            addAndMakeVisible (modeButton);
+
+            auto& movementButton = movementButtons[i][static_cast<size_t> (option)];
+            movementButton.setButtonText (movementNames[static_cast<size_t> (option)]);
+            movementButton.setName ("movement" + juce::String (stage + 1)
+                                    + movementNames[static_cast<size_t> (option)]);
+            movementButton.setClickingTogglesState (true);
+            movementButton.setRadioGroupId (3 + stage);
+            movementButton.setToggleState (option == 0, juce::dontSendNotification);
+            addAndMakeVisible (movementButton);
+        }
+
+        configureLabel (movementLabels[i], "Movement", 18.0f, primaryTextColour, true);
+        movementLabels[i].setJustificationType (juce::Justification::centred);
+        addAndMakeVisible (movementLabels[i]);
+
+        const std::array<juce::String, 3> sliderNames { "Window size", "Speed", "Pitch" };
+        for (int control = 0; control < 3; ++control)
+        {
+            auto& label = dynamicSliderLabels[i][static_cast<size_t> (control)];
+            configureLabel (label, sliderNames[static_cast<size_t> (control)], 18.0f);
+            label.setName (sliderNames[static_cast<size_t> (control)] + juce::String (stage + 1));
+            addAndMakeVisible (label);
+
+            auto& value = dynamicValueLabels[i][static_cast<size_t> (control)];
+            configureLabel (value, "", 17.0f);
+            value.setName ("dynamicValue" + juce::String (stage + 1)
+                           + juce::String (control + 1));
+            value.setJustificationType (juce::Justification::centredRight);
+            addAndMakeVisible (value);
+
+            auto& slider = dynamicSliders[i][static_cast<size_t> (control)];
+            slider.setSliderStyle (juce::Slider::LinearHorizontal);
+            slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+            slider.setColour (juce::Slider::trackColourId, accentColour);
+            slider.setColour (juce::Slider::backgroundColourId, inactiveTrackColour);
+            slider.setColour (juce::Slider::thumbColourId, juce::Colour (0xffe1e4e8));
+            slider.setName ("dynamicControl" + juce::String (stage + 1)
+                            + juce::String (control + 1));
+            if (control == 0)
+                slider.setRange (10.0, 400.0, 1.0);
+            else if (control == 1)
+                slider.setRange (-4.0, 4.0, 0.01);
+            else
+                slider.setRange (-24.0, 24.0, 1.0);
+            const std::array<double, 3> initialValues { 120.0, 1.0, 0.0 };
+            slider.setValue (initialValues[static_cast<size_t> (control)], juce::dontSendNotification);
+            slider.onValueChange = [this, stage, control]
+            {
+                updateDynamicValueDisplay (stage, control);
+            };
+            addAndMakeVisible (slider);
+            updateDynamicValueDisplay (stage, control);
+        }
+        updateDynamicControls (stage);
     }
     setResizable (true, true);
     setResizeLimits (1080, 624, 1440, 840);
@@ -471,6 +545,21 @@ void PkConvAudioProcessorEditor::paint (juce::Graphics& g)
         g.fillRoundedRectangle (bounds, ui (8.0f));
         g.setColour (borderColour);
         g.drawRoundedRectangle (bounds, ui (8.0f), ui (1.0f));
+    }
+
+    for (size_t stage = 0; stage < stageGroups.size(); ++stage)
+    {
+        const auto heading = convolutionTypeLabels[stage].getBounds();
+        const auto textWidth = juce::GlyphArrangement::getStringWidth (
+            convolutionTypeLabels[stage].getFont(), convolutionTypeLabels[stage].getText());
+        const auto gap = static_cast<float> (ui (10));
+        const auto centreX = static_cast<float> (heading.getCentreX());
+        const auto halfText = textWidth * 0.5f;
+        const auto left = static_cast<float> (waveforms[stage]->getX());
+        const auto right = static_cast<float> (waveforms[stage]->getRight());
+        g.setColour (borderColour);
+        g.drawHorizontalLine (heading.getCentreY(), left, centreX - halfText - gap);
+        g.drawHorizontalLine (heading.getCentreY(), centreX + halfText + gap, right);
     }
 
     const auto header = getLocalBounds().reduced (ui (28), ui (8)).removeFromTop (ui (62));
@@ -522,11 +611,66 @@ void PkConvAudioProcessorEditor::resized()
         auto buttonRow = inner.removeFromTop (ui (34));
         loadButtons[static_cast<size_t> (stage)].setBounds (buttonRow.removeFromLeft (ui (130)));
         buttonRow.removeFromLeft (ui (8));
-        clearButtons[static_cast<size_t> (stage)].setBounds (buttonRow.removeFromLeft (ui (120)));
-        inner.removeFromTop (ui (5));
-        filenameLabels[static_cast<size_t> (stage)].setBounds (inner.removeFromTop (ui (24)));
-        inner.removeFromTop (ui (8));
+        clearButtons[static_cast<size_t> (stage)].setBounds (buttonRow.removeFromRight (ui (120)));
+        buttonRow.removeFromRight (ui (8));
+        filenameLabels[static_cast<size_t> (stage)].setBounds (buttonRow.reduced (0, ui (5)));
+
+        inner.removeFromTop (ui (6));
+        auto controls = inner.removeFromBottom (ui (204));
+        inner.removeFromBottom (ui (6));
         waveforms[static_cast<size_t> (stage)]->setBounds (inner);
+
+        auto heading = controls.removeFromTop (ui (32));
+        convolutionTypeLabels[static_cast<size_t> (stage)].setBounds (heading);
+        controls.removeFromTop (ui (2));
+        auto selectorRow = controls.removeFromTop (ui (36));
+        const auto modeWidth = juce::jmin (ui (250), selectorRow.getWidth() / 2);
+        auto modeArea = selectorRow.withX (selectorRow.getX() + ui (48)).withWidth (modeWidth);
+        const auto modeSegmentWidth = modeArea.getWidth() / 2;
+        for (int option = 0; option < 2; ++option)
+            convolutionTypeButtons[static_cast<size_t> (stage)][static_cast<size_t> (option)].setBounds (
+                modeArea.getX() + option * modeSegmentWidth, modeArea.getY(), modeSegmentWidth,
+                modeArea.getHeight());
+
+        const auto movementButtonWidth = juce::jmin (ui (260), selectorRow.getWidth() / 2);
+        const auto movementLabelWidth = ui (110);
+        const auto movementGap = ui (8);
+        const auto movementTotalWidth = movementLabelWidth + movementGap + movementButtonWidth;
+        const auto movementX = selectorRow.getRight() - ui (56) - movementTotalWidth;
+        movementLabels[static_cast<size_t> (stage)].setBounds (
+            movementX, selectorRow.getY(), movementLabelWidth, selectorRow.getHeight());
+        const auto movementSegmentWidth = movementButtonWidth / 2;
+        for (int option = 0; option < 2; ++option)
+            movementButtons[static_cast<size_t> (stage)][static_cast<size_t> (option)].setBounds (
+                movementX + movementLabelWidth + movementGap + option * movementSegmentWidth,
+                selectorRow.getY(), movementSegmentWidth, selectorRow.getHeight());
+
+        controls.removeFromTop (ui (4));
+        const auto sliderRowHeight = ui (34);
+        const auto sliderGap = ui (4);
+        const auto sliderStackHeight = sliderRowHeight * 3 + sliderGap * 2;
+        controls.removeFromTop (juce::jmax (0, (controls.getHeight() - sliderStackHeight) / 2));
+        for (int control = 0; control < 3; ++control)
+        {
+            auto row = controls.removeFromTop (sliderRowHeight);
+            const auto index = static_cast<size_t> (stage);
+            const auto controlIndex = static_cast<size_t> (control);
+            const auto labelX = row.getX() + ui (28);
+            const auto labelWidth = ui (160);
+            const auto valueWidth = ui (72);
+            const auto valueRightInset = ui (12);
+            const auto valueX = row.getRight() - valueRightInset - valueWidth;
+            dynamicSliderLabels[index][controlIndex].setBounds (
+                labelX, row.getY(), labelWidth, row.getHeight());
+            dynamicValueLabels[index][controlIndex].setBounds (
+                valueX, row.getY(), valueWidth, row.getHeight());
+            const auto trackX = labelX + labelWidth + ui (6);
+            const auto trackRight = valueX - ui (8);
+            dynamicSliders[index][controlIndex].setBounds (
+                trackX, row.getY(), juce::jmax (1, trackRight - trackX), row.getHeight());
+            if (control < 2)
+                controls.removeFromTop (sliderGap);
+        }
     }
 }
 
@@ -592,6 +736,57 @@ void PkConvAudioProcessorEditor::updateStageDisplay (int stage)
         static_cast<float> (filenameLabels[index].getWidth())), juce::dontSendNotification);
     filenameLabels[index].setTooltip (data.filename);
     waveforms[index]->setData (data);
+}
+
+void PkConvAudioProcessorEditor::updateDynamicControls (int stage)
+{
+    const auto index = static_cast<size_t> (stage);
+    const auto isDynamic = convolutionTypeButtons[index][1].getToggleState();
+    const auto textAlpha = isDynamic ? 1.0f : 0.42f;
+    const auto buttonTextAlpha = isDynamic ? 1.0f : 0.84f;
+
+    movementLabels[index].setColour (juce::Label::textColourId,
+        primaryTextColour.withMultipliedAlpha (textAlpha));
+
+    for (auto& button : movementButtons[index])
+    {
+        button.setEnabled (isDynamic);
+        button.setColour (juce::TextButton::buttonColourId,
+            juce::Colour (0xff51555a).withMultipliedAlpha (isDynamic ? 1.0f : 0.45f));
+        button.setColour (juce::TextButton::buttonOnColourId,
+            accentColour.withMultipliedAlpha (isDynamic ? 1.0f : 0.45f));
+        button.setColour (juce::TextButton::textColourOffId,
+            primaryTextColour.withMultipliedAlpha (buttonTextAlpha));
+        button.setColour (juce::TextButton::textColourOnId,
+            primaryTextColour.withMultipliedAlpha (buttonTextAlpha));
+    }
+
+    for (size_t control = 0; control < dynamicSliders[index].size(); ++control)
+    {
+        dynamicSliders[index][control].setEnabled (isDynamic);
+        dynamicSliderLabels[index][control].setColour (juce::Label::textColourId,
+            primaryTextColour.withMultipliedAlpha (textAlpha));
+        dynamicValueLabels[index][control].setColour (juce::Label::textColourId,
+            primaryTextColour.withMultipliedAlpha (textAlpha));
+    }
+}
+
+void PkConvAudioProcessorEditor::updateDynamicValueDisplay (int stage, int control)
+{
+    const auto index = static_cast<size_t> (stage);
+    const auto value = dynamicSliders[index][static_cast<size_t> (control)].getValue();
+    juce::String text;
+    if (control == 0)
+        text = juce::String (juce::roundToInt (value)) + " ms";
+    else if (control == 1)
+        text = juce::String (value, 2) + "x";
+    else
+    {
+        const auto pitch = juce::roundToInt (value);
+        text = juce::String (pitch >= 0 ? "+" : "") + juce::String (pitch) + " st";
+    }
+    dynamicValueLabels[index][static_cast<size_t> (control)].setText (
+        text, juce::dontSendNotification);
 }
 
 void PkConvAudioProcessorEditor::timerCallback()
