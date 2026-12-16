@@ -444,7 +444,6 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
         addAndMakeVisible (*waveforms[i]);
 
         configureLabel (convolutionTypeLabels[i], "Convolution Type", 20.0f);
-        convolutionTypeLabels[i].setJustificationType (juce::Justification::centred);
         addAndMakeVisible (convolutionTypeLabels[i]);
 
         const std::array<juce::String, 2> modeNames { "Static", "Dynamic" };
@@ -472,7 +471,6 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
         }
 
         configureLabel (movementLabels[i], "Movement", 18.0f, primaryTextColour, true);
-        movementLabels[i].setJustificationType (juce::Justification::centred);
         addAndMakeVisible (movementLabels[i]);
 
         const std::array<juce::String, 3> sliderNames { "Window size", "Speed", "Pitch" };
@@ -547,21 +545,6 @@ void PkConvAudioProcessorEditor::paint (juce::Graphics& g)
         g.drawRoundedRectangle (bounds, ui (8.0f), ui (1.0f));
     }
 
-    for (size_t stage = 0; stage < stageGroups.size(); ++stage)
-    {
-        const auto heading = convolutionTypeLabels[stage].getBounds();
-        const auto textWidth = juce::GlyphArrangement::getStringWidth (
-            convolutionTypeLabels[stage].getFont(), convolutionTypeLabels[stage].getText());
-        const auto gap = static_cast<float> (ui (10));
-        const auto centreX = static_cast<float> (heading.getCentreX());
-        const auto halfText = textWidth * 0.5f;
-        const auto left = static_cast<float> (waveforms[stage]->getX());
-        const auto right = static_cast<float> (waveforms[stage]->getRight());
-        g.setColour (borderColour);
-        g.drawHorizontalLine (heading.getCentreY(), left, centreX - halfText - gap);
-        g.drawHorizontalLine (heading.getCentreY(), centreX + halfText + gap, right);
-    }
-
     const auto header = getLocalBounds().reduced (ui (28), ui (8)).removeFromTop (ui (62));
     const auto dividerX = titleLabel.getRight() + ui (4);
     g.setColour (juce::Colour (0xff777b7e));
@@ -616,33 +599,44 @@ void PkConvAudioProcessorEditor::resized()
         filenameLabels[static_cast<size_t> (stage)].setBounds (buttonRow.reduced (0, ui (5)));
 
         inner.removeFromTop (ui (6));
-        auto controls = inner.removeFromBottom (ui (204));
+        auto controls = inner.removeFromBottom (ui (172));
         inner.removeFromBottom (ui (6));
         waveforms[static_cast<size_t> (stage)]->setBounds (inner);
 
-        auto heading = controls.removeFromTop (ui (32));
-        convolutionTypeLabels[static_cast<size_t> (stage)].setBounds (heading);
-        controls.removeFromTop (ui (2));
         auto selectorRow = controls.removeFromTop (ui (36));
-        const auto modeWidth = juce::jmin (ui (250), selectorRow.getWidth() / 2);
-        auto modeArea = selectorRow.withX (selectorRow.getX() + ui (48)).withWidth (modeWidth);
-        const auto modeSegmentWidth = modeArea.getWidth() / 2;
+        constexpr int selectorLabelGap = 9;
+        const auto selectorRightInset = ui (12);
+        const auto selectorCentreGap = ui (20);
+        const auto index = static_cast<size_t> (stage);
+        auto& convolutionLabel = convolutionTypeLabels[index];
+        auto& movementLabel = movementLabels[index];
+        const auto convolutionLabelWidth = juce::roundToInt (
+            juce::GlyphArrangement::getStringWidth (convolutionLabel.getFont(),
+                                                     convolutionLabel.getText()));
+        const auto movementLabelWidth = juce::roundToInt (
+            juce::GlyphArrangement::getStringWidth (movementLabel.getFont(), movementLabel.getText()));
+        const auto availableButtonWidth = juce::jmax (0, selectorRow.getWidth() - selectorRightInset
+            - convolutionLabelWidth - movementLabelWidth - 2 * selectorLabelGap - selectorCentreGap);
+        const auto modeWidth = juce::jmin (ui (250), availableButtonWidth / 2);
+        const auto movementButtonWidth = juce::jmin (ui (260), availableButtonWidth - modeWidth);
+        const auto convolutionGroupX = selectorRow.getX() + ui (12);
+        convolutionLabel.setBounds (convolutionGroupX, selectorRow.getY(),
+                                    convolutionLabelWidth, selectorRow.getHeight());
+        const auto modeX = convolutionGroupX + convolutionLabelWidth + selectorLabelGap;
+        const auto modeSegmentWidth = modeWidth / 2;
         for (int option = 0; option < 2; ++option)
             convolutionTypeButtons[static_cast<size_t> (stage)][static_cast<size_t> (option)].setBounds (
-                modeArea.getX() + option * modeSegmentWidth, modeArea.getY(), modeSegmentWidth,
-                modeArea.getHeight());
+                modeX + option * modeSegmentWidth, selectorRow.getY(), modeSegmentWidth,
+                selectorRow.getHeight());
 
-        const auto movementButtonWidth = juce::jmin (ui (260), selectorRow.getWidth() / 2);
-        const auto movementLabelWidth = ui (110);
-        const auto movementGap = ui (8);
-        const auto movementTotalWidth = movementLabelWidth + movementGap + movementButtonWidth;
-        const auto movementX = selectorRow.getRight() - ui (56) - movementTotalWidth;
-        movementLabels[static_cast<size_t> (stage)].setBounds (
-            movementX, selectorRow.getY(), movementLabelWidth, selectorRow.getHeight());
+        const auto movementX = selectorRow.getRight() - selectorRightInset
+            - movementLabelWidth - selectorLabelGap - movementButtonWidth;
+        movementLabel.setBounds (movementX, selectorRow.getY(), movementLabelWidth,
+                                 selectorRow.getHeight());
         const auto movementSegmentWidth = movementButtonWidth / 2;
         for (int option = 0; option < 2; ++option)
             movementButtons[static_cast<size_t> (stage)][static_cast<size_t> (option)].setBounds (
-                movementX + movementLabelWidth + movementGap + option * movementSegmentWidth,
+                movementX + movementLabelWidth + selectorLabelGap + option * movementSegmentWidth,
                 selectorRow.getY(), movementSegmentWidth, selectorRow.getHeight());
 
         controls.removeFromTop (ui (4));
@@ -653,19 +647,20 @@ void PkConvAudioProcessorEditor::resized()
         for (int control = 0; control < 3; ++control)
         {
             auto row = controls.removeFromTop (sliderRowHeight);
-            const auto index = static_cast<size_t> (stage);
             const auto controlIndex = static_cast<size_t> (control);
             const auto labelX = row.getX() + ui (28);
-            const auto labelWidth = ui (160);
+            const auto longestLabelWidth = juce::roundToInt (
+                juce::GlyphArrangement::getStringWidth (
+                    dynamicSliderLabels[index][0].getFont(), dynamicSliderLabels[index][0].getText()));
             const auto valueWidth = ui (72);
             const auto valueRightInset = ui (12);
             const auto valueX = row.getRight() - valueRightInset - valueWidth;
             dynamicSliderLabels[index][controlIndex].setBounds (
-                labelX, row.getY(), labelWidth, row.getHeight());
+                labelX, row.getY(), longestLabelWidth, row.getHeight());
             dynamicValueLabels[index][controlIndex].setBounds (
                 valueX, row.getY(), valueWidth, row.getHeight());
-            const auto trackX = labelX + labelWidth + ui (6);
-            const auto trackRight = valueX - ui (8);
+            const auto trackX = labelX + longestLabelWidth + 2;
+            const auto trackRight = valueX - 1 + ui (20);
             dynamicSliders[index][controlIndex].setBounds (
                 trackX, row.getY(), juce::jmax (1, trackRight - trackX), row.getHeight());
             if (control < 2)

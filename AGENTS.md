@@ -70,9 +70,11 @@ All times stated in project work—including build timestamps, dialogue archive 
 ## GitHub operations
 
 - Use Git commands to push commits and the `gh` CLI/API for GitHub tasks such as releases.
+- For a Pete-authorized commit and push, first review the intended changes and make the local commit. GitHub connectivity or authentication checks are not prerequisites for the local commit. The standalone daily GitHub check is optional and does not gate local commits.
+- After committing, prepare the required Release arm64 VST3 from that exact commit, then perform any GitHub checks needed for publication and attempt the push. Run checks such as `git -C pkConv ls-remote origin refs/heads/main` and `gh api --hostname github.com user --jq .login` separately in the normal sandbox; the expected account is `PeteKellock`. Use `--repo PeteKellock/pkConv` for release commands that support it. If `gh auth status` fails but the authenticated API check succeeds, continue. Use command exit codes and verified remote state as the deciding evidence. If Git prints macOS credential-helper warnings but the push exits successfully and the remote branch matches the intended commit, continue with release verification.
+- If GitHub access, a required check, or the push fails, keep the local commit intact. Report its hash, the exact failed command and error with credentials omitted, and what remains unpublished. Distinguish network or DNS failures from authentication failures. When access is restored, retry publication of the same commit.
 - Do not use browser access or switch to the browser UI as a fallback unless Pete explicitly authorizes browser use for that specific task.
-- If GitHub access fails, stop and report the exact command and error. Do not request browser access as a workaround.
-- Distinguish network or DNS failures from authentication failures. Do not claim a push or release succeeded without verifying it.
+- Do not claim a push or release succeeded without verifying it. If publication is blocked, stop the publication attempt without removing or replacing the local commit. Do not request browser access as a workaround.
 
 ## Codex Dialogue Archive Standard
 
