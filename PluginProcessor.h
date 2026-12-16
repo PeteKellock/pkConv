@@ -64,7 +64,10 @@ public:
     KernelDisplayData getKernelDisplayData (int stage) const;
     juce::String getLastLoadError() const;
     bool waitForKernelRequests (int timeoutMilliseconds);
+    static juce::String dynamicParameterId (int stage, const juce::String& control);
     float getDspLoad() const noexcept { return dspLoadPercent.load (std::memory_order_relaxed); }
+    int getDynamicScanPosition (int stage) const noexcept;
+    int getDynamicKernelLength (int stage) const noexcept;
     juce::AudioProcessorValueTreeState parameters;
 
 private:
@@ -81,6 +84,7 @@ private:
 
     struct InstallPayload;
     struct LoadRequest;
+    struct InputHistory;
     class KernelWorker;
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
@@ -99,6 +103,17 @@ private:
     std::array<InstallPayload*, 2> previousEngines {};
     std::array<bool, 2> transitionActive {};
     std::array<int, 2> transitionProgress {};
+    std::array<int, 2> transitionLengths {};
+    std::array<std::unique_ptr<InputHistory>, 2> inputHistory;
+    std::array<std::atomic<std::uint64_t>, 2> historyWriteClocks {};
+    std::array<std::atomic<std::uint64_t>, 2> snapshotVersions {};
+    std::array<std::atomic<std::uint64_t>, 2> kernelRequestVersions {};
+    std::array<std::atomic<std::uint64_t>, 2> settledKernelRequestVersions {};
+    std::atomic<std::uint64_t> processedSampleClock { 0 };
+    std::array<std::atomic<bool>, 2> historyRefreshRequested {};
+    std::array<std::atomic<bool>, 2> resetDynamicStateRequested {};
+    std::array<std::atomic<int>, 2> activeDynamicStarts {};
+    std::array<std::atomic<int>, 2> activeDynamicLengths {};
 
     mutable std::mutex snapshotMutex;
     std::array<KernelSnapshot, 2> snapshots;

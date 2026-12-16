@@ -97,5 +97,6 @@ private:
     std::array<std::array<juce::Slider, 3>, 2> dynamicSliders;
     std::array<std::unique_ptr<juce::FileChooser>, 2> fileChoosers;
     juce::String lastShownError;
+    bool syncingDynamicControls = false;
 };
 

@@ -448,6 +448,12 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
 
         const std::array<juce::String, 2> modeNames { "Static", "Dynamic" };
         const std::array<juce::String, 2> movementNames { "Linear", "Random" };
+        const auto modeId = PkConvAudioProcessor::dynamicParameterId (stage, "Mode");
+        const auto movementId = PkConvAudioProcessor::dynamicParameterId (stage, "Movement");
+        const auto* modeValue = audioProcessor.parameters.getRawParameterValue (modeId);
+        const auto* movementValue = audioProcessor.parameters.getRawParameterValue (movementId);
+        const auto initialMode = modeValue != nullptr ? juce::roundToInt (modeValue->load()) : 0;
+        const auto initialMovement = movementValue != nullptr ? juce::roundToInt (movementValue->load()) : 0;
         for (int option = 0; option < 2; ++option)
         {
             auto& modeButton = convolutionTypeButtons[i][static_cast<size_t> (option)];
@@ -456,8 +462,14 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
                                 + modeNames[static_cast<size_t> (option)]);
             modeButton.setClickingTogglesState (true);
             modeButton.setRadioGroupId (1 + stage);
-            modeButton.setToggleState (option == 1, juce::dontSendNotification);
-            modeButton.onClick = [this, stage] { updateDynamicControls (stage); };
+            modeButton.setToggleState (option == initialMode, juce::dontSendNotification);
+            modeButton.onClick = [this, stage, option]
+            {
+                const auto id = PkConvAudioProcessor::dynamicParameterId (stage, "Mode");
+                if (auto* parameter = audioProcessor.parameters.getParameter (id))
+                    parameter->setValueNotifyingHost (parameter->convertTo0to1 (static_cast<float> (option)));
+                updateDynamicControls (stage);
+            };
             addAndMakeVisible (modeButton);
 
             auto& movementButton = movementButtons[i][static_cast<size_t> (option)];
@@ -466,7 +478,13 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
                                     + movementNames[static_cast<size_t> (option)]);
             movementButton.setClickingTogglesState (true);
             movementButton.setRadioGroupId (3 + stage);
-            movementButton.setToggleState (option == 0, juce::dontSendNotification);
+            movementButton.setToggleState (option == initialMovement, juce::dontSendNotification);
+            movementButton.onClick = [this, stage, option]
+            {
+                const auto id = PkConvAudioProcessor::dynamicParameterId (stage, "Movement");
+                if (auto* parameter = audioProcessor.parameters.getParameter (id))
+                    parameter->setValueNotifyingHost (parameter->convertTo0to1 (static_cast<float> (option)));
+            };
             addAndMakeVisible (movementButton);
         }
 
@@ -502,10 +520,24 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
                 slider.setRange (-4.0, 4.0, 0.01);
             else
                 slider.setRange (-24.0, 24.0, 1.0);
-            const std::array<double, 3> initialValues { 120.0, 1.0, 0.0 };
-            slider.setValue (initialValues[static_cast<size_t> (control)], juce::dontSendNotification);
+            const std::array<juce::String, 3> parameterNames { "Window", "Speed", "Pitch" };
+            const auto* rawValue = audioProcessor.parameters.getRawParameterValue (
+                PkConvAudioProcessor::dynamicParameterId (stage, parameterNames[static_cast<size_t> (control)]));
+            const std::array<double, 3> defaults { 100.0, 1.0, 0.0 };
+            slider.setValue (rawValue != nullptr ? rawValue->load() : defaults[static_cast<size_t> (control)],
+                             juce::dontSendNotification);
             slider.onValueChange = [this, stage, control]
             {
+                if (! syncingDynamicControls)
+                {
+                    const std::array<juce::String, 3> callbackParameterNames { "Window", "Speed", "Pitch" };
+                    const auto id = PkConvAudioProcessor::dynamicParameterId (
+                        stage, callbackParameterNames[static_cast<size_t> (control)]);
+                    if (auto* parameter = audioProcessor.parameters.getParameter (id))
+                        parameter->setValueNotifyingHost (parameter->convertTo0to1 (
+                            static_cast<float> (dynamicSliders[static_cast<size_t> (stage)]
+                                [static_cast<size_t> (control)].getValue())));
+                }
                 updateDynamicValueDisplay (stage, control);
             };
             addAndMakeVisible (slider);
@@ -786,6 +818,43 @@ void PkConvAudioProcessorEditor::updateDynamicValueDisplay (int stage, int contr
 
 void PkConvAudioProcessorEditor::timerCallback()
 {
+    syncingDynamicControls = true;
+    for (int stage = 0; stage < 2; ++stage)
+    {
+        const auto index = static_cast<size_t> (stage);
+        const auto* mode = audioProcessor.parameters.getRawParameterValue (
+            PkConvAudioProcessor::dynamicParameterId (stage, "Mode"));
+        const auto* movement = audioProcessor.parameters.getRawParameterValue (
+            PkConvAudioProcessor::dynamicParameterId (stage, "Movement"));
+        const auto modeIndex = mode != nullptr ? juce::jlimit (0, 1, juce::roundToInt (mode->load())) : 0;
+        const auto movementIndex = movement != nullptr
+            ? juce::jlimit (0, 1, juce::roundToInt (movement->load())) : 0;
+        auto modeChanged = false;
+        for (int option = 0; option < 2; ++option)
+        {
+            const auto desiredMode = option == modeIndex;
+            const auto desiredMovement = option == movementIndex;
+            modeChanged = modeChanged
+                || convolutionTypeButtons[index][static_cast<size_t> (option)].getToggleState() != desiredMode;
+            convolutionTypeButtons[index][static_cast<size_t> (option)].setToggleState (
+                desiredMode, juce::dontSendNotification);
+            movementButtons[index][static_cast<size_t> (option)].setToggleState (
+                desiredMovement, juce::dontSendNotification);
+        }
+        const std::array<juce::String, 3> names { "Window", "Speed", "Pitch" };
+        for (int control = 0; control < 3; ++control)
+            if (const auto* raw = audioProcessor.parameters.getRawParameterValue (
+                    PkConvAudioProcessor::dynamicParameterId (stage, names[static_cast<size_t> (control)])))
+            {
+                auto& slider = dynamicSliders[index][static_cast<size_t> (control)];
+                if (std::abs (slider.getValue() - raw->load()) > 0.0001)
+                    slider.setValue (raw->load(), juce::dontSendNotification);
+                updateDynamicValueDisplay (stage, control);
+            }
+        if (modeChanged)
+            updateDynamicControls (stage);
+    }
+    syncingDynamicControls = false;
     const auto wet = audioProcessor.parameters.getRawParameterValue ("wetDry")->load (std::memory_order_relaxed);
     wetDryValue.setText (juce::String (juce::roundToInt (wet * 100.0f)) + "%", juce::dontSendNotification);
     dspLoadLabel.setText ("DSP Load: " + juce::String (audioProcessor.getDspLoad(), 1) + "%",

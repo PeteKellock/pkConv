@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 
 namespace
 {
@@ -356,6 +357,205 @@ void testIndependentStagesAndSerialConvolution()
            "stage 2 operates independently when stage 1 is cleared");
 }
 
+void setRawParameter (PkConvAudioProcessor& processor, const juce::String& id, float value)
+{
+    if (auto* parameter = processor.parameters.getParameter (id))
+        parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
+}
+
+void advanceProcessor (PkConvAudioProcessor& processor, int blocks, bool fullScale = false)
+{
+    juce::MidiBuffer midi;
+    auto finite = true;
+    for (int blockIndex = 0; blockIndex < blocks; ++blockIndex)
+    {
+        juce::AudioBuffer<float> block (2, 512);
+        for (int channel = 0; channel < 2; ++channel)
+            for (int sample = 0; sample < block.getNumSamples(); ++sample)
+                block.setSample (channel, sample, fullScale
+                    ? ((blockIndex + sample + channel) % 2 == 0 ? 1.0f : -1.0f) : 0.0f);
+        processor.processBlock (block, midi);
+        for (int channel = 0; channel < block.getNumChannels(); ++channel)
+            for (int sample = 0; sample < block.getNumSamples(); ++sample)
+                finite = finite && std::isfinite (block.getSample (channel, sample));
+        juce::Thread::sleep (12);
+    }
+    check (finite, "Dynamic processing remains finite across repeated updates");
+}
+
+void testDynamicDefaultsAndScanControls()
+{
+    PkConvAudioProcessor processor;
+    const std::array<std::pair<juce::String, float>, 10> defaults {{
+        { "conv1Mode", 0.0f }, { "conv1Movement", 0.0f }, { "conv1Window", 100.0f },
+        { "conv1Speed", 1.0f }, { "conv1Pitch", 0.0f },
+        { "conv2Mode", 0.0f }, { "conv2Movement", 0.0f }, { "conv2Window", 100.0f },
+        { "conv2Speed", 1.0f }, { "conv2Pitch", 0.0f }
+    }};
+    auto defaultsPass = true;
+    for (const auto& entry : defaults)
+    {
+        const auto* value = processor.parameters.getRawParameterValue (entry.first);
+        defaultsPass = defaultsPass && value != nullptr && std::abs (value->load() - entry.second) < 0.001f;
+    }
+    check (defaultsPass, "Both stages default to Static, Linear, 100 ms, 1x and 0 st");
+
+    juce::MemoryBlock completeState;
+    processor.getStateInformation (completeState);
+    juce::MemoryInputStream completeInput (completeState.getData(), completeState.getSize(), false);
+    const auto legacyMagic = completeInput.readString();
+    const auto currentXmlText = completeInput.readString();
+    auto parsedXml = juce::XmlDocument::parse (currentXmlText);
+    const auto currentTree = parsedXml != nullptr ? juce::ValueTree::fromXml (*parsedXml) : juce::ValueTree();
+    juce::ValueTree legacyTree (currentTree.getType());
+    for (int child = 0; child < currentTree.getNumChildren(); ++child)
+    {
+        const auto id = currentTree.getChild (child).getProperty ("id").toString();
+        if (id == "pluginOn" || id == "wetDry")
+            legacyTree.addChild (currentTree.getChild (child).createCopy(), -1, nullptr);
+    }
+    const auto legacyXml = legacyTree.createXml();
+    juce::MemoryBlock legacyState;
+    juce::MemoryOutputStream legacyOutput (legacyState, false);
+    legacyOutput.writeString (legacyMagic);
+    legacyOutput.writeString (legacyXml != nullptr ? legacyXml->toString() : juce::String());
+    legacyOutput.writeBool (false);
+    legacyOutput.writeBool (false);
+    legacyOutput.flush();
+    PkConvAudioProcessor restoredLegacy;
+    setRawParameter (restoredLegacy, "conv1Mode", 1.0f);
+    setRawParameter (restoredLegacy, "conv1Window", 400.0f);
+    restoredLegacy.setStateInformation (legacyState.getData(), static_cast<int> (legacyState.getSize()));
+    const auto* restoredLegacyMode = restoredLegacy.parameters.getRawParameterValue ("conv1Mode");
+    const auto* restoredLegacyWindow = restoredLegacy.parameters.getRawParameterValue ("conv1Window");
+    check (restoredLegacyMode != nullptr && restoredLegacyMode->load() < 0.5f
+           && restoredLegacyWindow != nullptr && std::abs (restoredLegacyWindow->load() - 100.0f) < 0.01f,
+           "Older states missing Dynamic parameters restore defaults (mode="
+               + juce::String (restoredLegacyMode != nullptr ? restoredLegacyMode->load() : -99.0f)
+               + ", window="
+               + juce::String (restoredLegacyWindow != nullptr ? restoredLegacyWindow->load() : -99.0f) + ")");
+
+    processor.prepareToPlay (48000.0, 512);
+    const auto file = writeAudioFile ("dynamic-scan-stereo.wav", false, makeKernel (2, 100000), 48000.0);
+    setRawParameter (processor, "conv1Mode", 1.0f);
+    setRawParameter (processor, "conv1Movement", 0.0f);
+    setRawParameter (processor, "conv1Window", 10.0f);
+    setRawParameter (processor, "conv1Speed", 4.0f);
+    processor.loadKernelFile (0, file);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (0).channelCount == 2; });
+    advanceProcessor (processor, 60);
+    const auto forward = processor.getDynamicScanPosition (0);
+    check (forward > 0, "Positive Linear speed scans forward through valid window positions");
+
+    setRawParameter (processor, "conv1Speed", -4.0f);
+    advanceProcessor (processor, 8);
+    const auto reverse = processor.getDynamicScanPosition (0);
+    check (reverse >= 0 && reverse < forward, "Negative Linear speed scans backward");
+
+    setRawParameter (processor, "conv1Speed", 0.0f);
+    advanceProcessor (processor, 8);
+    const auto held = processor.getDynamicScanPosition (0);
+    advanceProcessor (processor, 8);
+    check (held >= 0 && processor.getDynamicScanPosition (0) == held,
+           "Zero Linear speed holds its window position");
+
+    const auto unpitchedLength = processor.getDynamicKernelLength (0);
+    setRawParameter (processor, "conv1Pitch", 12.0f);
+    advanceProcessor (processor, 30);
+    const auto pitchedLength = processor.getDynamicKernelLength (0);
+    check (unpitchedLength > 0 && pitchedLength > 0
+           && std::abs (pitchedLength * 2 - unpitchedLength) < 8,
+           "+12 st resamples the selected 10 ms slice to about half its length");
+    check (processor.getDynamicScanPosition (1) == -1,
+           "Changing stage 1 Dynamic controls leaves stage 2 Static");
+
+    const auto replacement = writeAudioFile ("dynamic-replacement.wav", false, makeKernel (2, 24000), 48000.0);
+    processor.loadKernelFile (0, replacement);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (0).filename == "dynamic-replacement.wav"; });
+    advanceProcessor (processor, 30);
+    check (processor.getKernelDisplayData (0).filename == "dynamic-replacement.wav"
+           && processor.getDynamicKernelLength (0) > 0,
+           "Replacing a kernel during Dynamic updates settles on the replacement snapshot");
+}
+
+void testDynamicBothStagesFiniteAndStateRoundTrip()
+{
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+    const auto file = writeAudioFile ("dynamic-long-stereo.wav", false, makeKernel (2, 50000), 48000.0);
+    for (int stage = 0; stage < 2; ++stage)
+    {
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (stage, "Mode"), 1.0f);
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (stage, "Movement"), 1.0f);
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (stage, "Window"), 400.0f);
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (stage, "Speed"), 4.0f);
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (stage, "Pitch"), -24.0f);
+        processor.loadKernelFile (stage, file);
+    }
+    runUntil (processor, [&]
+    {
+        return processor.getKernelDisplayData (0).channelCount == 2
+            && processor.getKernelDisplayData (1).channelCount == 2;
+    });
+    advanceProcessor (processor, 240, true);
+    check (processor.getDynamicKernelLength (0) > 0 && processor.getDynamicKernelLength (1) > 0,
+           "Both stages prepare long, down-pitched Dynamic snapshots from stereo kernels");
+
+    juce::MemoryBlock state;
+    processor.getStateInformation (state);
+    PkConvAudioProcessor restored;
+    restored.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+    const auto* restoredMode = restored.parameters.getRawParameterValue ("conv2Mode");
+    const auto* restoredWindow = restored.parameters.getRawParameterValue ("conv2Window");
+    const auto* restoredPitch = restored.parameters.getRawParameterValue ("conv2Pitch");
+    check (restoredMode != nullptr && restoredMode->load() > 0.5f
+           && restoredWindow != nullptr && std::abs (restoredWindow->load() - 400.0f) < 0.01f
+           && restoredPitch != nullptr && std::abs (restoredPitch->load() + 24.0f) < 0.01f,
+           "Dynamic controls survive the existing processor state round trip");
+}
+
+void testDynamicHeldFilterDoesNotDip()
+{
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+    juce::AudioBuffer<float> kernel (2, 4800);
+    kernel.clear();
+    kernel.setSample (0, 1000, 1.0f);
+    kernel.setSample (1, 1000, 1.0f);
+    const auto file = writeAudioFile ("dynamic-held-filter.wav", false, kernel, 48000.0);
+    processor.loadKernelFile (0, file);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (0).filename == "dynamic-held-filter.wav"; });
+    setRawParameter (processor, "conv1Mode", 1.0f);
+    setRawParameter (processor, "conv1Window", 100.0f);
+    setRawParameter (processor, "conv1Speed", 0.0f);
+
+    auto minimum = std::numeric_limits<double>::max();
+    auto maximum = 0.0;
+    juce::MidiBuffer midi;
+    for (int blockIndex = 0; blockIndex < 110; ++blockIndex)
+    {
+        juce::AudioBuffer<float> block (2, 512);
+        block.clear();
+        for (int channel = 0; channel < 2; ++channel)
+            for (int sample = 0; sample < block.getNumSamples(); ++sample)
+                block.setSample (channel, sample, 0.05f);
+        processor.processBlock (block, midi);
+        if (blockIndex >= 30)
+        {
+            double sum = 0.0;
+            for (int channel = 0; channel < 2; ++channel)
+                for (int sample = 0; sample < block.getNumSamples(); ++sample)
+                    sum += std::abs (block.getSample (channel, sample));
+            const auto mean = sum / static_cast<double> (block.getNumChannels() * block.getNumSamples());
+            minimum = std::min (minimum, mean);
+            maximum = std::max (maximum, mean);
+        }
+        juce::Thread::sleep (12);
+    }
+    check (minimum > 0.04 && maximum - minimum < 0.005,
+           "A held Dynamic filter keeps a steady level without recurring transition dips");
+}
+
 void testMonoHostWithStereoKernel()
 {
     PkConvAudioProcessor processor;
@@ -580,12 +780,16 @@ void testBypassSerialPathAndLimiter()
 int main()
 {
     juce::ScopedJuceInitialiser_GUI initialiseJuce;
+    std::cout << std::unitbuf;
     std::cout << "pkConv processor checks\n";
     testFileLoadingAndFailurePreservation();
     testSilentKernelAndStateRoundTrip();
     testWaveformUsesDecodedFileLevel();
     testWaveformScreenshotReferences();
     testIndependentStagesAndSerialConvolution();
+    testDynamicDefaultsAndScanControls();
+    testDynamicBothStagesFiniteAndStateRoundTrip();
+    testDynamicHeldFilterDoesNotDip();
     testMonoHostWithStereoKernel();
     testReplacementStressAndWaveforms();
     testWaveformTimeAxisTicks();
