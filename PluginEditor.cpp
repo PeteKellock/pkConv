@@ -241,10 +241,86 @@ void PkConvLookAndFeel::drawLinearSlider (juce::Graphics& g, int x, int y, int w
                    thumbDiameter, thumbDiameter);
 }
 
-KernelWaveform::KernelWaveform (juce::String titleIn, int stageIn)
-    : title (std::move (titleIn))
+void KernelAuditionButton::setPlaying (bool playingIn)
 {
-    juce::ignoreUnused (stageIn);
+    if (playing == playingIn) return;
+    playing = playingIn;
+    repaint();
+}
+
+void KernelAuditionButton::paint (juce::Graphics& g)
+{
+    const auto diameter = static_cast<float> (juce::jmin (getWidth(), getHeight()));
+    auto circle = juce::Rectangle<float> (0.0f, 0.0f, diameter, diameter);
+    g.setColour (accentColour.withMultipliedAlpha (isEnabled() ? 1.0f : 0.45f));
+    g.fillEllipse (circle);
+    g.setColour (juce::Colours::white.withMultipliedAlpha (isEnabled() ? 1.0f : 0.6f));
+    if (playing)
+    {
+        const auto barWidth = diameter * 0.16f;
+        const auto barHeight = diameter * 0.46f;
+        const auto gap = diameter * 0.12f;
+        const auto x = (diameter - (barWidth * 2.0f + gap)) * 0.5f;
+        const auto y = (diameter - barHeight) * 0.5f;
+        g.fillRect (x, y, barWidth, barHeight);
+        g.fillRect (x + barWidth + gap, y, barWidth, barHeight);
+    }
+    else
+    {
+        juce::Path triangle;
+        triangle.startNewSubPath (diameter * 0.38f, diameter * 0.27f);
+        triangle.lineTo (diameter * 0.70f, diameter * 0.50f);
+        triangle.lineTo (diameter * 0.38f, diameter * 0.73f);
+        triangle.closeSubPath();
+        g.fillPath (triangle);
+    }
+}
+
+void KernelAuditionButton::mouseUp (const juce::MouseEvent& event)
+{
+    if (isEnabled() && event.mouseWasClicked() && getLocalBounds().contains (event.getPosition())
+        && onClick != nullptr)
+        onClick();
+}
+
+KernelWaveform::KernelWaveform (juce::String titleIn, int stageIn, PkConvAudioProcessor& processorIn)
+    : title (std::move (titleIn)), stage (stageIn), processor (processorIn)
+{
+    auditionButton.setName ("kernelAudition" + juce::String (stage + 1));
+    auditionButton.onClick = [this]
+    {
+        if (processor.isAuditionPlaying (stage)) processor.pauseAudition (stage);
+        else processor.playAudition (stage);
+        repaint();
+    };
+    addAndMakeVisible (auditionButton);
+}
+
+void KernelWaveform::resized()
+{
+    auto area = getLocalBounds().reduced (ui (12), ui (9));
+    area.removeFromTop (ui (22));
+    const auto labelHeight = ui (18);
+    const auto plotBottom = area.getBottom() - labelHeight - ui (6);
+    const auto diameter = ui (21);
+    auditionButton.setBounds (getWidth() - ui (12) - diameter,
+                              plotBottom - ui (2) - diameter, diameter, diameter);
+    auditionButton.setEnabled (data.channelCount > 0 && data.waveform != nullptr);
+}
+
+void KernelWaveform::mouseDown (const juce::MouseEvent& event)
+{
+    if (data.durationSeconds <= 0.0) return;
+    auto area = getLocalBounds().reduced (ui (12), ui (9));
+    area.removeFromTop (ui (22));
+    area.removeFromBottom (ui (18) + ui (6));
+    const auto left = area.getX();
+    const auto width = juce::jmax (1, area.getWidth());
+    const auto seconds = event.x < left ? 0.0
+        : data.durationSeconds * juce::jlimit (0.0, 1.0,
+            static_cast<double> (event.x - left) / juce::jmax (1, width - 1));
+    processor.setAuditionHome (stage, seconds);
+    repaint();
 }
 
 void KernelWaveform::setData (PkConvAudioProcessor::KernelDisplayData dataIn)
@@ -254,10 +330,12 @@ void KernelWaveform::setData (PkConvAudioProcessor::KernelDisplayData dataIn)
         && data.channelCount == dataIn.channelCount)
     {
         data = std::move (dataIn);
+        auditionButton.setEnabled (data.channelCount > 0 && data.waveform != nullptr);
         return;
     }
 
     data = std::move (dataIn);
+    auditionButton.setEnabled (data.channelCount > 0 && data.waveform != nullptr);
     repaint();
 }
 
@@ -393,6 +471,17 @@ void KernelWaveform::paint (juce::Graphics& g)
         envelope.closeSubPath();
         g.fillPath (envelope);
     }
+
+    const auto markerX = [&] (double seconds)
+    {
+        return plot.getX() + juce::roundToInt (juce::jlimit (0.0, 1.0, seconds / data.durationSeconds)
+            * static_cast<double> (plotWidth - 1));
+    };
+    g.setColour (juce::Colours::white.withAlpha (0.38f));
+    g.drawVerticalLine (markerX (processor.getAuditionHead (stage)), (float) plot.getY(), (float) plot.getBottom());
+    g.setColour (juce::Colours::white.withAlpha (0.9f));
+    g.drawVerticalLine (markerX (processor.getAuditionHome (stage)), (float) plot.getY(), (float) plot.getBottom());
+    auditionButton.setPlaying (processor.isAuditionPlaying (stage));
 }
 
 PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& processorIn)
@@ -440,7 +529,7 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
         configureLabel (filenameLabels[i], "", 18.0f, secondaryTextColour);
         filenameLabels[i].setName ("kernelFilename" + juce::String (stage + 1));
         addAndMakeVisible (filenameLabels[i]);
-        waveforms[i] = std::make_unique<KernelWaveform> ("Kernel " + juce::String (stage + 1), stage);
+        waveforms[i] = std::make_unique<KernelWaveform> ("Kernel " + juce::String (stage + 1), stage, audioProcessor);
         addAndMakeVisible (*waveforms[i]);
 
         configureLabel (convolutionTypeLabels[i], "Convolution Type", 20.0f);
@@ -822,6 +911,7 @@ void PkConvAudioProcessorEditor::timerCallback()
     for (int stage = 0; stage < 2; ++stage)
     {
         const auto index = static_cast<size_t> (stage);
+        waveforms[index]->repaint();
         const auto* mode = audioProcessor.parameters.getRawParameterValue (
             PkConvAudioProcessor::dynamicParameterId (stage, "Mode"));
         const auto* movement = audioProcessor.parameters.getRawParameterValue (

@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -62,6 +63,12 @@ public:
     void loadKernelFile (int stage, const juce::File& file);
     void clearKernel (int stage);
     KernelDisplayData getKernelDisplayData (int stage) const;
+    void setAuditionHome (int stage, double seconds) noexcept;
+    void playAudition (int stage) noexcept;
+    void pauseAudition (int stage) noexcept;
+    double getAuditionHead (int stage) const noexcept;
+    double getAuditionHome (int stage) const noexcept;
+    bool isAuditionPlaying (int stage) const noexcept;
     juce::String getLastLoadError() const;
     bool waitForKernelRequests (int timeoutMilliseconds);
     static juce::String dynamicParameterId (int stage, const juce::String& control);
@@ -94,7 +101,9 @@ private:
     void updateSnapshotFromPayload (const InstallPayload& payload);
     void retirePayloadFromAudioThread (int stage, InstallPayload* payload) noexcept;
     void processLimiter (juce::AudioBuffer<float>& buffer, int startSample, int numSamples) noexcept;
+    void updateDspLoad (std::chrono::steady_clock::time_point blockStart, int samples) noexcept;
 
+    juce::dsp::ConvolutionMessageQueue convolutionQueue;
     std::unique_ptr<KernelWorker> kernelWorker;
     std::array<std::atomic<InstallPayload*>, 2> pendingInstalls {};
     std::array<std::atomic<InstallPayload*>, 2> retiredPayloads {};
@@ -114,6 +123,14 @@ private:
     std::array<std::atomic<bool>, 2> resetDynamicStateRequested {};
     std::array<std::atomic<int>, 2> activeDynamicStarts {};
     std::array<std::atomic<int>, 2> activeDynamicLengths {};
+    std::array<std::atomic<double>, 2> auditionHome {};
+    std::array<std::atomic<double>, 2> auditionHead {};
+    std::array<std::atomic<bool>, 2> auditionRequested {};
+    std::array<std::atomic<int>, 2> auditionCommandVersion {};
+    std::array<int, 2> auditionSeenCommand {};
+    int auditionStage = -1;
+    int auditionPendingStage = -1;
+    int auditionFadeOutRemaining = 0;
 
     mutable std::mutex snapshotMutex;
     std::array<KernelSnapshot, 2> snapshots;

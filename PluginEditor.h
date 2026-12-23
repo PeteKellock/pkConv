@@ -38,16 +38,33 @@ public:
                            juce::Slider::SliderStyle, juce::Slider&) override;
 };
 
+class KernelAuditionButton final : public juce::Component
+{
+public:
+    std::function<void()> onClick;
+    void setPlaying (bool playingIn);
+    void paint (juce::Graphics& graphics) override;
+    void mouseUp (const juce::MouseEvent& event) override;
+
+private:
+    bool playing = false;
+};
+
 class KernelWaveform final : public juce::Component
 {
 public:
-    KernelWaveform (juce::String titleIn, int stageIn);
+    KernelWaveform (juce::String titleIn, int stageIn, PkConvAudioProcessor& processorIn);
     void setData (PkConvAudioProcessor::KernelDisplayData dataIn);
     void paint (juce::Graphics& graphics) override;
+    void resized() override;
+    void mouseDown (const juce::MouseEvent& event) override;
 
 private:
     juce::String title;
     PkConvAudioProcessor::KernelDisplayData data;
+    int stage = 0;
+    PkConvAudioProcessor& processor;
+    KernelAuditionButton auditionButton;
 };
 
 class PkConvAudioProcessorEditor final : public juce::AudioProcessorEditor,
