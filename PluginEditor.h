@@ -54,13 +54,14 @@ class KernelWaveform final : public juce::Component
 {
 public:
     KernelWaveform (juce::String titleIn, int stageIn, PkConvAudioProcessor& processorIn);
-    void setData (PkConvAudioProcessor::KernelDisplayData dataIn);
+    void setData (PkConvAudioProcessor::KernelDisplayData dataIn, juce::String loadErrorIn);
     void paint (juce::Graphics& graphics) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent& event) override;
 
 private:
     juce::String title;
+    juce::String loadError;
     PkConvAudioProcessor::KernelDisplayData data;
     int stage = 0;
     PkConvAudioProcessor& processor;
@@ -81,6 +82,7 @@ private:
     void showKernelChooser (int stage);
     void updateStageDisplay (int stage);
     void updateDynamicControls (int stage);
+    void updateRoutingControls();
     void updateDynamicValueDisplay (int stage, int control);
     static juce::ApplicationProperties& getApplicationProperties();
     static juce::File getRememberedKernelFolder();
@@ -96,6 +98,8 @@ private:
     juce::Label wetDryLabel;
     juce::Label wetDryValue;
     juce::Label dspLoadLabel;
+    std::array<juce::TextButton, 2> routingButtons { juce::TextButton { "Serial" },
+                                                     juce::TextButton { "Parallel" } };
     juce::AudioProcessorValueTreeState::ButtonAttachment pluginOnAttachment;
     juce::AudioProcessorValueTreeState::SliderAttachment wetDryAttachment;
     std::array<juce::GroupComponent, 2> stageGroups;

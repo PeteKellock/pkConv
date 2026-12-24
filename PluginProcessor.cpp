@@ -9,8 +9,8 @@
 
 namespace
 {
-constexpr auto stateMagic = "PKCONV_STATE_1";
-constexpr auto displayStateExtensionMagic = "PKCONV_DISPLAY_1";
+constexpr auto stateMagic = "PKCONV_STATE_2";
+constexpr auto legacyStateMagic = "PKCONV_STATE_1";
 constexpr std::int64_t maximumKernelFloatSamples = 12 * 1024 * 1024;
 constexpr double minimumKernelRate = 1000.0;
 constexpr double maximumKernelRate = 768000.0;
@@ -155,7 +155,7 @@ bool acceptedExtension (const juce::File& file)
 struct PkConvAudioProcessor::InstallPayload
 {
     juce::AudioBuffer<float> samples;
-    juce::AudioBuffer<float> auditionSamples;
+    std::shared_ptr<const juce::AudioBuffer<float>> auditionSamples;
     KernelDisplayData decodedFileDisplay;
     std::unique_ptr<juce::dsp::Convolution> engine;
     int stage = 0;
@@ -168,6 +168,11 @@ struct PkConvAudioProcessor::InstallPayload
     bool clear = false;
     bool dynamic = false;
     std::uint64_t historyEndSample = 0;
+    std::uint64_t requestVersion = 0;
+    juce::String fullPath;
+    bool restorePath = false;
+    bool retainPathOnClear = false;
+    bool preservePath = false;
     int dynamicStartSample = 0;
     int dynamicKernelFrames = 0;
 };
@@ -179,6 +184,7 @@ struct PkConvAudioProcessor::LoadRequest
     int stage = 0;
     std::uint64_t requestVersion = 0;
     juce::File file;
+    bool restorePath = false;
     KernelSnapshot snapshot;
 };
 
@@ -226,8 +232,11 @@ public:
     void enqueue (std::unique_ptr<LoadRequest> request)
     {
         const auto stage = static_cast<size_t> (request->stage);
-        request->requestVersion = owner.kernelRequestVersions[stage].fetch_add (
-            1, std::memory_order_acq_rel) + 1;
+        {
+            const std::lock_guard<std::mutex> snapshotLock (owner.snapshotMutex);
+            request->requestVersion = owner.kernelRequestVersions[stage].fetch_add (
+                1, std::memory_order_acq_rel) + 1;
+        }
         {
             const std::lock_guard<std::mutex> lock (mutex);
             if (queued[stage] != nullptr)
@@ -291,9 +300,14 @@ private:
             error = "Choose a WAV or AIFF kernel.";
             return false;
         }
+        if (! file.exists())
+        {
+            error = "The kernel file could not be found.";
+            return false;
+        }
         if (! file.existsAsFile())
         {
-            error = "The selected kernel file is unavailable.";
+            error = "The kernel path is not a readable file.";
             return false;
         }
 
@@ -334,7 +348,9 @@ private:
     void publishError (const juce::String& message)
     {
         const std::lock_guard<std::mutex> lock (owner.snapshotMutex);
-        owner.lastLoadError = message;
+        if (message.isEmpty()) owner.lastLoadError.clear();
+        else if (owner.lastLoadError.isEmpty()) owner.lastLoadError = message;
+        else if (! owner.lastLoadError.contains (message)) owner.lastLoadError += "\n" + message;
     }
 
     float parameter (int stage, const juce::String& control) const
@@ -413,7 +429,7 @@ private:
         owner.outstandingRequests.fetch_add (1, std::memory_order_relaxed);
     }
 
-    juce::AudioBuffer<float> makeAuditionSamples (
+    std::shared_ptr<const juce::AudioBuffer<float>> makeAuditionSamples (
         const PkConvAudioProcessor::KernelSnapshot& source, double hostRate)
     {
         if (source.displayWaveform == nullptr || source.displayChannelCount < 1
@@ -425,7 +441,8 @@ private:
         for (int channel = 0; channel < source.displayChannelCount; ++channel)
             original.copyFrom (channel, 0,
                 source.displayWaveform->channels[static_cast<size_t> (channel)].samples.data(), frames);
-        return resampleKernel (original, source.displaySampleRate, hostRate);
+        return std::make_shared<const juce::AudioBuffer<float>> (
+            resampleKernel (original, source.displaySampleRate, hostRate));
     }
 
     void makeStaticReplacement (int stage, const PkConvAudioProcessor::KernelSnapshot& source)
@@ -434,13 +451,17 @@ private:
             return;
         auto payload = std::make_unique<InstallPayload>();
         payload->stage = stage;
+        payload->requestVersion = owner.kernelRequestVersions[static_cast<size_t> (stage)]
+                                      .load (std::memory_order_acquire);
         payload->sampleRate = source.sampleRate;
         payload->filename = source.filename;
+        payload->fullPath = source.fullPath;
+        payload->preservePath = true;
         payload->maxChannelEnergy = source.maxChannelEnergy;
         payload->samples = source.samples;
         payload->restoreAuditionHome = true;
         payload->preserveAuditionTransport = true;
-        payload->auditionSamples = makeAuditionSamples (source, source.sampleRate);
+        payload->auditionSamples = source.auditionAudio;
         const juce::dsp::ProcessSpec spec { source.sampleRate,
             static_cast<juce::uint32> (owner.maximumBlockSize),
             static_cast<juce::uint32> (owner.activeChannels) };
@@ -595,12 +616,15 @@ private:
             auto payload = std::make_unique<InstallPayload>();
             payload->stage = stage;
             payload->dynamic = true;
+            payload->requestVersion = requestVersion;
             payload->restoreAuditionHome = true;
             payload->preserveAuditionTransport = true;
-            payload->auditionSamples = makeAuditionSamples (source, hostRate);
+            payload->auditionSamples = source.auditionAudio;
             payload->dynamicStartSample = start;
             payload->dynamicKernelFrames = kernel.getNumSamples();
             payload->filename = source.filename;
+            payload->fullPath = source.fullPath;
+            payload->preservePath = true;
             payload->sampleRate = hostRate;
             const juce::dsp::ProcessSpec spec { hostRate,
                 static_cast<juce::uint32> (owner.maximumBlockSize),
@@ -642,10 +666,52 @@ private:
         }
     }
 
+    void updateRestoreClear (std::unique_ptr<InstallPayload> payload,
+                             const LoadRequest& request, const juce::String& error)
+    {
+        const auto stage = static_cast<size_t> (request.stage);
+        if (owner.kernelRequestVersions[stage].load (std::memory_order_acquire) != request.requestVersion)
+        {
+            owner.outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
+            return;
+        }
+        if (! owner.updateSnapshotFromPayload (*payload))
+        {
+            owner.outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
+            return;
+        }
+        auto* raw = payload.release();
+        if (auto* superseded = owner.pendingInstalls[stage].exchange (raw, std::memory_order_acq_rel))
+        {
+            delete superseded;
+            owner.outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
+        }
+        owner.settledKernelRequestVersions[stage].store (request.requestVersion, std::memory_order_release);
+        const auto message = error == "The kernel file could not be found."
+            ? "Missing kernel: " + request.file.getFullPathName()
+            : "Kernel load failed: " + request.file.getFullPathName();
+        {
+            const std::lock_guard<std::mutex> lock (owner.snapshotMutex);
+            if (owner.kernelRequestVersions[stage].load (std::memory_order_acquire)
+                == request.requestVersion)
+                owner.kernelLoadErrors[stage] = message;
+        }
+        publishError (message);
+    }
+
     void process (LoadRequest& request)
     {
+        const auto requestStage = static_cast<size_t> (request.stage);
+        if (owner.kernelRequestVersions[requestStage].load (std::memory_order_acquire)
+            != request.requestVersion)
+        {
+            owner.outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
+            return;
+        }
         auto payload = std::make_unique<InstallPayload>();
         payload->stage = request.stage;
+        payload->requestVersion = request.requestVersion;
+        payload->restorePath = request.restorePath;
         double sourceRate = request.snapshot.sampleRate;
         juce::String filename;
 
@@ -658,9 +724,26 @@ private:
         }
         else if (request.kind == LoadRequest::Kind::file)
         {
+            payload->fullPath = request.file.getFullPathName();
             juce::String error;
             if (! decodeFile (request.file, payload->samples, sourceRate, error))
             {
+                if (request.requestVersion != owner.kernelRequestVersions[static_cast<size_t> (request.stage)]
+                    .load (std::memory_order_acquire))
+                {
+                    owner.outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
+                    return;
+                }
+                if (request.restorePath)
+                {
+                    payload->clear = true;
+                    payload->retainPathOnClear = true;
+                    payload->samples.setSize (1, 1);
+                    payload->samples.setSample (0, 0, 1.0f);
+                    updateRestoreClear (std::move (payload), request, error);
+                    return;
+                }
+                error = "Kernel load failed: " + request.file.getFullPathName();
                 publishError (error);
                 owner.settledKernelRequestVersions[static_cast<size_t> (request.stage)].store (
                     request.requestVersion, std::memory_order_release);
@@ -668,12 +751,16 @@ private:
                 return;
             }
             filename = request.file.getFileName();
+            payload->fullPath = request.file.getFullPathName();
         }
         else
         {
             payload->restoreAuditionHome = true;
             payload->samples = std::move (request.snapshot.samples);
             filename = request.snapshot.filename;
+            payload->fullPath = request.snapshot.fullPath;
+            payload->preservePath = true;
+            payload->auditionSamples = request.snapshot.auditionAudio;
             sourceRate = request.snapshot.sampleRate;
             if (request.snapshot.displayWaveform != nullptr
                 && request.snapshot.displayChannelCount > 0
@@ -737,7 +824,6 @@ private:
             payload->samples = std::move (normalized);
             payload->sampleRate = hostRate;
             payload->filename = filename;
-            owner.updateSnapshotFromPayload (*payload);
 
             if (! payload->clear && payload->hasDecodedFileDisplay
                 && payload->decodedFileDisplay.waveform != nullptr)
@@ -751,9 +837,16 @@ private:
                     for (int channel = 0; channel < original.getNumChannels(); ++channel)
                         original.copyFrom (channel, 0, waveform.channels[static_cast<size_t> (channel)].samples.data(),
                                            original.getNumSamples());
-                    payload->auditionSamples = resampleKernel (original,
-                        payload->decodedFileDisplay.sampleRate, hostRate);
+                    payload->auditionSamples = std::make_shared<const juce::AudioBuffer<float>> (
+                        resampleKernel (original, payload->decodedFileDisplay.sampleRate, hostRate));
                 }
+            }
+
+            if (owner.kernelRequestVersions[requestStage].load (std::memory_order_acquire)
+                != request.requestVersion || ! owner.updateSnapshotFromPayload (*payload))
+            {
+                owner.outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
+                return;
             }
 
             if (! payload->clear)
@@ -771,6 +864,12 @@ private:
                 payload->engine->reset();
             }
 
+            if (owner.kernelRequestVersions[requestStage].load (std::memory_order_acquire)
+                != request.requestVersion)
+            {
+                owner.outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
+                return;
+            }
             auto* raw = payload.release();
             const auto stage = static_cast<size_t> (request.stage);
             if (auto* superseded = owner.pendingInstalls[stage].exchange (raw, std::memory_order_acq_rel))
@@ -778,8 +877,19 @@ private:
                 delete superseded;
                 owner.outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
             }
-            owner.settledKernelRequestVersions[stage].store (request.requestVersion, std::memory_order_release);
-            publishError ({});
+            if (owner.kernelRequestVersions[stage].load (std::memory_order_acquire) == request.requestVersion)
+                owner.settledKernelRequestVersions[stage].store (request.requestVersion, std::memory_order_release);
+            else
+            {
+                auto* stale = owner.pendingInstalls[stage].exchange (nullptr, std::memory_order_acq_rel);
+                if (stale != nullptr && stale->requestVersion == request.requestVersion)
+                {
+                    delete stale;
+                    owner.outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
+                }
+            }
+            if (! request.restorePath)
+                publishError ({});
         }
     }
 
@@ -855,6 +965,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout PkConvAudioProcessor::create
     layout.add (std::make_unique<juce::AudioParameterFloat> (
         juce::ParameterID { "wetDry", 1 }, "Wet/Dry",
         juce::NormalisableRange<float> { 0.0f, 1.0f, 0.001f }, 1.0f));
+    layout.add (std::make_unique<juce::AudioParameterChoice> (
+        juce::ParameterID { "routing", 1 }, "Routing", juce::StringArray { "Serial", "Parallel" }, 0));
     for (int stage = 0; stage < 2; ++stage)
     {
         const auto prefix = "conv" + juce::String (stage + 1);
@@ -903,6 +1015,11 @@ void PkConvAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
         dryBuffer.setSize (activeChannels, maximumBlockSize, false, true, true);
         stageOldBuffer.setSize (activeChannels, maximumBlockSize, false, true, true);
         stageNewBuffer.setSize (activeChannels, maximumBlockSize, false, true, true);
+        parallelStageOneBuffer.setSize (activeChannels, maximumBlockSize, false, true, true);
+        routingMode = juce::jlimit (0, 1, juce::roundToInt (
+            parameters.getRawParameterValue ("routing")->load (std::memory_order_relaxed)));
+        routingTarget = routingMode;
+        routingFadePhase = routingFadeProgress = 0;
         wetDrySmoother.reset (currentSampleRate, 0.02);
         wetDrySmoother.setCurrentAndTargetValue (
             parameters.getRawParameterValue ("wetDry")->load (std::memory_order_relaxed));
@@ -1007,6 +1124,13 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         {
             if (auto* payload = pendingInstalls[index].exchange (nullptr, std::memory_order_acq_rel))
             {
+                if (payload->requestVersion != 0
+                    && payload->requestVersion != kernelRequestVersions[index].load (std::memory_order_acquire))
+                {
+                    retirePayloadFromAudioThread (stage, payload);
+                    outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
+                    continue;
+                }
                 const auto historyNow = historyWriteClocks[index].load (std::memory_order_acquire);
                 auto caughtUp = ! payload->dynamic || (historyNow >= payload->historyEndSample
                     && historyNow - payload->historyEndSample <= static_cast<std::uint64_t> (maximumBlockSize));
@@ -1022,9 +1146,11 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                 if (! payload->preserveAuditionTransport)
                 {
                     auditionRequested[index].store (false, std::memory_order_release);
-                    if (! payload->restoreAuditionHome || payload->clear || payload->auditionSamples.getNumSamples() == 0)
+                    if (! payload->restoreAuditionHome || payload->clear || payload->auditionSamples == nullptr
+                        || payload->auditionSamples->getNumSamples() == 0)
                         auditionHome[index].store (0.0, std::memory_order_release);
-                    auditionHead[index].store (payload->clear || payload->auditionSamples.getNumSamples() == 0
+                    auditionHead[index].store (payload->clear || payload->auditionSamples == nullptr
+                        || payload->auditionSamples->getNumSamples() == 0
                         ? 0.0 : auditionHome[index].load (std::memory_order_acquire), std::memory_order_release);
                     if (auditionStage == stage)
                         auditionStage = -1;
@@ -1066,7 +1192,8 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         {
             auditionSeenCommand[i] = command;
             if (auditionRequested[i].load (std::memory_order_acquire)
-                && activeEngines[i] != nullptr && activeEngines[i]->auditionSamples.getNumSamples() > 0)
+                && activeEngines[i] != nullptr && activeEngines[i]->auditionSamples != nullptr
+                && activeEngines[i]->auditionSamples->getNumSamples() > 0)
             {
                 if (auditionStage >= 0 && auditionStage != stage)
                 {
@@ -1092,7 +1219,21 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         for (int channel = 0; channel < channels; ++channel)
             dryBuffer.copyFrom (channel, 0, buffer, channel, offset, chunkSize);
 
-        for (int stage = 0; stage < 2; ++stage)
+        const auto routeRequested = juce::jlimit (0, 1, juce::roundToInt (
+            parameters.getRawParameterValue ("routing")->load (std::memory_order_relaxed)));
+        if (routingFadePhase == 0 && routeRequested != routingMode)
+        {
+            routingTarget = routeRequested;
+            routingFadePhase = 1;
+            routingFadeProgress = 0;
+        }
+        else if (routingFadePhase == 1)
+            routingTarget = routeRequested;
+
+        const auto chunkRouting = routingMode;
+        const auto routeFadeLength = juce::jmax (1, juce::roundToInt (currentSampleRate * 0.01));
+        bool routeSwitchedThisChunk = false;
+        const auto processStage = [&] (int stage)
         {
             const auto index = static_cast<size_t> (stage);
             const auto blockClock = processedSampleClock.load (std::memory_order_relaxed)
@@ -1117,7 +1258,7 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                     const juce::dsp::ProcessContextReplacing<float> context (block);
                     active->engine->process (context);
                 }
-                continue;
+                return;
             }
 
             for (int channel = 0; channel < channels; ++channel)
@@ -1162,15 +1303,74 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                 if (transitionProgress[index] >= transitionLengths[index])
                     transitionActive[index] = false;
             }
+
+        };
+
+        if (chunkRouting == 0)
+        {
+            processStage (0);
+            processStage (1);
+        }
+        else
+        {
+            for (int stage = 0; stage < 2; ++stage)
+            {
+                for (int channel = 0; channel < channels; ++channel)
+                    buffer.copyFrom (channel, offset, dryBuffer, channel, 0, chunkSize);
+                processStage (stage);
+                if (stage == 0)
+                    for (int channel = 0; channel < channels; ++channel)
+                        parallelStageOneBuffer.copyFrom (channel, 0, buffer, channel, offset, chunkSize);
+            }
+            const auto hasKernel = [&] (int stage)
+            {
+                const auto index = static_cast<size_t> (stage);
+                return (activeEngines[index] != nullptr && activeEngines[index]->engine != nullptr)
+                    || (transitionActive[index] && previousEngines[index] != nullptr
+                        && previousEngines[index]->engine != nullptr);
+            };
+            const auto firstLoaded = hasKernel (0);
+            const auto secondLoaded = hasKernel (1);
+            for (int channel = 0; channel < channels; ++channel)
+                for (int sample = 0; sample < chunkSize; ++sample)
+                {
+                    const auto first = parallelStageOneBuffer.getSample (channel, sample);
+                    const auto second = buffer.getSample (channel, offset + sample);
+                    const auto dry = dryBuffer.getSample (channel, sample);
+                    const auto combined = firstLoaded && secondLoaded ? 0.5f * (first + second)
+                        : firstLoaded ? first : secondLoaded ? second : dry;
+                    buffer.setSample (channel, offset + sample, combined);
+                }
         }
 
         for (int sample = 0; sample < chunkSize; ++sample)
         {
             const auto wet = wetDrySmoother.getNextValue();
+            auto routeGain = 1.0f;
+            if (routingFadePhase == 1)
+            {
+                routeGain = juce::jmax (0.0f, 1.0f
+                    - static_cast<float> (routingFadeProgress) / static_cast<float> (routeFadeLength));
+                if (++routingFadeProgress >= routeFadeLength)
+                {
+                    routingMode = routingTarget;
+                    routingFadePhase = 2;
+                    routingFadeProgress = 0;
+                    routeSwitchedThisChunk = true;
+                }
+            }
+            else if (routingFadePhase == 2 && ! routeSwitchedThisChunk)
+            {
+                routeGain = juce::jmin (1.0f, static_cast<float> (routingFadeProgress)
+                    / static_cast<float> (routeFadeLength));
+                if (++routingFadeProgress >= routeFadeLength)
+                    routingFadePhase = 0;
+            }
             for (int channel = 0; channel < channels; ++channel)
             {
                 const auto dry = dryBuffer.getSample (channel, sample);
-                const auto processed = buffer.getSample (channel, offset + sample);
+                const auto processed = dry + routeGain
+                    * (buffer.getSample (channel, offset + sample) - dry);
                 buffer.setSample (channel, offset + sample, (1.0f - wet) * dry + wet * processed);
             }
         }
@@ -1179,10 +1379,12 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         {
             const auto renderStage = auditionStage;
             auto* payload = activeEngines[static_cast<size_t> (renderStage)];
-            if (payload != nullptr && payload->auditionSamples.getNumSamples() > 0)
+            if (payload != nullptr && payload->auditionSamples != nullptr
+                && payload->auditionSamples->getNumSamples() > 0)
             {
-                const auto total = payload->auditionSamples.getNumSamples();
-                const auto count = payload->auditionSamples.getNumChannels();
+                const auto& audition = *payload->auditionSamples;
+                const auto total = audition.getNumSamples();
+                const auto count = audition.getNumChannels();
                 auto position = auditionHead[static_cast<size_t> (renderStage)].load (std::memory_order_relaxed)
                     * currentSampleRate;
                 const auto home = auditionHome[static_cast<size_t> (renderStage)].load (std::memory_order_relaxed);
@@ -1219,11 +1421,11 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                             }
                         }
                     }
-                    const auto left0 = payload->auditionSamples.getSample (0, frame);
-                    const auto left1 = payload->auditionSamples.getSample (0, next);
+                    const auto left0 = audition.getSample (0, frame);
+                    const auto left1 = audition.getSample (0, next);
                     const auto left = (left0 + fraction * (left1 - left0)) * gain;
-                    const auto right0 = count > 1 ? payload->auditionSamples.getSample (1, frame) : left0;
-                    const auto right1 = count > 1 ? payload->auditionSamples.getSample (1, next) : left1;
+                    const auto right0 = count > 1 ? audition.getSample (1, frame) : left0;
+                    const auto right1 = count > 1 ? audition.getSample (1, next) : left1;
                     const auto right = (right0 + fraction * (right1 - right0)) * gain;
                     buffer.setSample (0, offset + sample, left);
                     if (channels > 1)
@@ -1372,6 +1574,28 @@ void PkConvAudioProcessor::enqueueFileRequest (int stage, juce::File file)
     kernelWorker->enqueue (std::move (request));
 }
 
+void PkConvAudioProcessor::enqueueRestoreRequest (int stage, juce::String path)
+{
+    if (stage < 0 || stage > 1 || kernelWorker == nullptr) return;
+    auto request = std::make_unique<LoadRequest>();
+    request->stage = stage;
+    request->restorePath = true;
+    if (path.isEmpty()) request->kind = LoadRequest::Kind::clear;
+    else
+    {
+        request->kind = LoadRequest::Kind::file;
+        request->file = juce::File (path);
+    }
+    kernelWorker->enqueue (std::move (request));
+}
+
+juce::String PkConvAudioProcessor::getKernelPath (int stage) const
+{
+    if (stage < 0 || stage > 1) return {};
+    const std::lock_guard<std::mutex> lock (snapshotMutex);
+    return kernelPaths[static_cast<size_t> (stage)];
+}
+
 void PkConvAudioProcessor::enqueueBufferRequest (int stage, KernelSnapshot snapshot)
 {
     auto request = std::make_unique<LoadRequest>();
@@ -1391,13 +1615,15 @@ void PkConvAudioProcessor::enqueueClearRequest (int stage)
     kernelWorker->enqueue (std::move (request));
 }
 
-void PkConvAudioProcessor::updateSnapshotFromPayload (const InstallPayload& payload)
+bool PkConvAudioProcessor::updateSnapshotFromPayload (const InstallPayload& payload)
 {
     KernelSnapshot snapshot;
     snapshot.samples = payload.clear ? juce::AudioBuffer<float>() : juce::AudioBuffer<float> (payload.samples);
     snapshot.filename = payload.clear ? juce::String() : payload.filename;
+    snapshot.fullPath = payload.fullPath;
     snapshot.sampleRate = payload.clear ? 0.0 : payload.sampleRate;
     snapshot.maxChannelEnergy = payload.clear ? 0.0 : payload.maxChannelEnergy;
+    snapshot.auditionAudio = payload.auditionSamples;
 
     KernelDisplayData display;
     if (payload.hasDecodedFileDisplay)
@@ -1418,9 +1644,17 @@ void PkConvAudioProcessor::updateSnapshotFromPayload (const InstallPayload& payl
 
     const auto stage = static_cast<size_t> (payload.stage);
     const std::lock_guard<std::mutex> lock (snapshotMutex);
+    if (kernelRequestVersions[stage].load (std::memory_order_acquire) != payload.requestVersion)
+        return false;
     snapshots[stage] = std::move (snapshot);
     displayData[stage] = std::move (display);
+    if (! payload.preservePath)
+        kernelPaths[stage] = payload.clear && payload.retainPathOnClear ? payload.fullPath
+                                                                         : payload.clear ? juce::String() : payload.fullPath;
+    if (! payload.clear || ! payload.retainPathOnClear)
+        kernelLoadErrors[stage].clear();
     snapshotVersions[stage].fetch_add (1, std::memory_order_release);
+    return true;
 }
 
 PkConvAudioProcessor::KernelDisplayData PkConvAudioProcessor::getKernelDisplayData (int stage) const
@@ -1435,6 +1669,13 @@ juce::String PkConvAudioProcessor::getLastLoadError() const
 {
     const std::lock_guard<std::mutex> lock (snapshotMutex);
     return lastLoadError;
+}
+
+juce::String PkConvAudioProcessor::getKernelLoadError (int stage) const
+{
+    if (stage < 0 || stage > 1) return {};
+    const std::lock_guard<std::mutex> lock (snapshotMutex);
+    return kernelLoadErrors[static_cast<size_t> (stage)];
 }
 
 bool PkConvAudioProcessor::waitForKernelRequests (int timeoutMilliseconds)
@@ -1470,48 +1711,8 @@ void PkConvAudioProcessor::getStateInformation (juce::MemoryBlock& destinationDa
     output.writeString (xml != nullptr ? xml->toString() : juce::String());
 
     const std::lock_guard<std::mutex> lock (snapshotMutex);
-    for (const auto& snapshot : snapshots)
-    {
-        const auto hasKernel = snapshot.samples.getNumChannels() > 0 && snapshot.samples.getNumSamples() > 0;
-        output.writeBool (hasKernel);
-        if (! hasKernel)
-            continue;
-        output.writeString (snapshot.filename);
-        output.writeDouble (snapshot.sampleRate);
-        output.writeInt (snapshot.samples.getNumChannels());
-        output.writeInt (snapshot.samples.getNumSamples());
-        for (int channel = 0; channel < snapshot.samples.getNumChannels(); ++channel)
-            for (int sample = 0; sample < snapshot.samples.getNumSamples(); ++sample)
-                output.writeFloat (snapshot.samples.getSample (channel, sample));
-    }
-
-    // The DSP snapshot above contains the resampled, unit-energy kernel. Save
-    // the source-level waveform separately so state restore can reproduce the
-    // same fixed-full-scale display as loading that source file manually.
-    output.writeString (displayStateExtensionMagic);
-    for (const auto& snapshot : snapshots)
-    {
-        const auto hasDisplay = snapshot.displayWaveform != nullptr
-            && snapshot.displayChannelCount > 0
-            && snapshot.displayChannelCount <= 2
-            && snapshot.displaySampleRate >= minimumKernelRate
-            && snapshot.displaySampleRate <= maximumKernelRate
-            && ! snapshot.displayWaveform->channels[0].samples.empty();
-        output.writeBool (hasDisplay);
-        if (! hasDisplay)
-            continue;
-
-        const auto frames = snapshot.displayWaveform->channels[0].samples.size();
-        output.writeDouble (snapshot.displaySampleRate);
-        output.writeInt (snapshot.displayChannelCount);
-        output.writeInt (static_cast<int> (frames));
-        for (int channel = 0; channel < snapshot.displayChannelCount; ++channel)
-            for (const auto sample : snapshot.displayWaveform->channels[static_cast<size_t> (channel)].samples)
-                output.writeFloat (sample);
-    }
-    output.writeString ("PKCONV_AUDITION_HOME_1");
-    for (int stage = 0; stage < 2; ++stage)
-        output.writeDouble (auditionHome[static_cast<size_t> (stage)].load (std::memory_order_acquire));
+    for (const auto& path : kernelPaths)
+        output.writeString (path);
 }
 
 void PkConvAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
@@ -1519,7 +1720,9 @@ void PkConvAudioProcessor::setStateInformation (const void* data, int sizeInByte
     if (data == nullptr || sizeInBytes <= 0)
         return;
     juce::MemoryInputStream input (data, static_cast<size_t> (sizeInBytes), false);
-    if (input.readString() != stateMagic)
+    const auto magic = input.readString();
+    const auto isLegacyState = magic == legacyStateMagic;
+    if (! isLegacyState && magic != stateMagic)
         return;
 
     const auto xmlText = input.readString();
@@ -1529,107 +1732,19 @@ void PkConvAudioProcessor::setStateInformation (const void* data, int sizeInByte
     auto state = juce::ValueTree::fromXml (*xml);
     if (! state.isValid() || state.getType() != parameters.state.getType())
         return;
+    std::array<juce::String, 2> restoredPaths;
+    if (! isLegacyState)
+        for (auto& path : restoredPaths)
+            path = input.readString();
 
-    std::array<KernelSnapshot, 2> restored;
-    for (auto& snapshot : restored)
-    {
-        if (! input.readBool())
-            continue;
-        snapshot.filename = input.readString();
-        snapshot.sampleRate = input.readDouble();
-        const auto channels = input.readInt();
-        const auto frames = input.readInt();
-        if (channels < 1 || channels > 2 || frames < 1
-            || static_cast<std::int64_t> (channels) * frames > maximumKernelFloatSamples
-            || ! std::isfinite (snapshot.sampleRate) || snapshot.sampleRate < minimumKernelRate
-            || snapshot.sampleRate > maximumKernelRate)
-            return;
-        const auto audioBytes = static_cast<std::uint64_t> (channels)
-            * static_cast<std::uint64_t> (frames) * sizeof (float);
-        const auto remainingBytes = input.getNumBytesRemaining();
-        if (remainingBytes < 0 || audioBytes > static_cast<std::uint64_t> (remainingBytes))
-            return;
-        snapshot.samples.setSize (channels, frames, false, true, false);
-        for (int channel = 0; channel < channels; ++channel)
-            for (int sample = 0; sample < frames; ++sample)
-            {
-                const auto value = input.readFloat();
-                if (! std::isfinite (value))
-                    return;
-                snapshot.samples.setSample (channel, sample, value);
-            }
-        snapshot.maxChannelEnergy = maxChannelEnergy (snapshot.samples);
-    }
-
-    // Older states end after the DSP kernels. New states append the original
-    // source-level samples as an optional display-only extension.
-    if (input.getNumBytesRemaining() > 0)
-    {
-        if (input.readString() != displayStateExtensionMagic)
-            return;
-
-        for (auto& snapshot : restored)
-        {
-            if (! input.readBool())
-                continue;
-            const auto displayRate = input.readDouble();
-            const auto channels = input.readInt();
-            const auto frames = input.readInt();
-            if (snapshot.samples.getNumSamples() <= 0 || channels < 1 || channels > 2 || frames < 1
-                || static_cast<std::int64_t> (channels) * frames > maximumKernelFloatSamples
-                || ! std::isfinite (displayRate) || displayRate < minimumKernelRate
-                || displayRate > maximumKernelRate)
-                return;
-            const auto audioBytes = static_cast<std::uint64_t> (channels)
-                * static_cast<std::uint64_t> (frames) * sizeof (float);
-            const auto remainingBytes = input.getNumBytesRemaining();
-            if (remainingBytes < 0 || audioBytes > static_cast<std::uint64_t> (remainingBytes))
-                return;
-
-            auto display = std::make_shared<WaveformData>();
-            snapshot.displayChannelCount = channels;
-            snapshot.displaySampleRate = displayRate;
-            for (int channel = 0; channel < channels; ++channel)
-            {
-                auto& samples = display->channels[static_cast<size_t> (channel)].samples;
-                samples.resize (static_cast<size_t> (frames));
-                for (auto& sample : samples)
-                {
-                    sample = input.readFloat();
-                    if (! std::isfinite (sample))
-                        return;
-                }
-            }
-            snapshot.displayWaveform = std::move (display);
-        }
-        if (input.getNumBytesRemaining() > 0)
-        {
-            if (input.readString() != "PKCONV_AUDITION_HOME_1") return;
-            for (int stage = 0; stage < 2; ++stage)
-            {
-                const auto home = input.readDouble();
-                if (! std::isfinite (home) || home < 0.0) return;
-                const auto i = static_cast<size_t> (stage);
-                const auto duration = restored[i].displayChannelCount > 0
-                    && restored[i].displaySampleRate > 0.0
-                    ? static_cast<double> (restored[i].displayWaveform->channels[0].samples.size())
-                        / restored[i].displaySampleRate : 0.0;
-                auditionHome[i].store (juce::jmin (home, duration), std::memory_order_release);
-                auditionHead[i].store (juce::jmin (home, duration), std::memory_order_release);
-                auditionRequested[i].store (false, std::memory_order_release);
-            }
-        }
-        if (input.getNumBytesRemaining() != 0) return;
-    }
-
-    const std::array<std::pair<juce::String, float>, 10> dynamicDefaults {{
+    const std::array<std::pair<juce::String, float>, 11> dynamicDefaults {{
         { "conv1Mode", 0.0f }, { "conv1Movement", 0.0f }, { "conv1Window", 100.0f },
         { "conv1Speed", 1.0f }, { "conv1Pitch", 0.0f },
         { "conv2Mode", 0.0f }, { "conv2Movement", 0.0f }, { "conv2Window", 100.0f },
-        { "conv2Speed", 1.0f }, { "conv2Pitch", 0.0f }
+        { "conv2Speed", 1.0f }, { "conv2Pitch", 0.0f }, { "routing", 0.0f }
     }};
-    std::array<bool, 10> hasDynamicParameter {};
-    std::array<float, 10> restoredDynamicValues {};
+    std::array<bool, 11> hasDynamicParameter {};
+    std::array<float, 11> restoredDynamicValues {};
     for (size_t index = 0; index < dynamicDefaults.size(); ++index)
         restoredDynamicValues[index] = dynamicDefaults[index].second;
     for (int child = 0; child < state.getNumChildren(); ++child)
@@ -1657,8 +1772,22 @@ void PkConvAudioProcessor::setStateInformation (const void* data, int sizeInByte
             if (auto* rawValue = parameters.getRawParameterValue (dynamicDefaults[index].first))
                 rawValue->store (restoredDynamicValues[index], std::memory_order_relaxed);
         }
+    {
+        const std::lock_guard<std::mutex> lock (snapshotMutex);
+        for (auto& version : kernelRequestVersions)
+            version.fetch_add (1, std::memory_order_acq_rel);
+        kernelPaths = restoredPaths;
+        lastLoadError.clear();
+    }
     for (int stage = 0; stage < 2; ++stage)
-        enqueueBufferRequest (stage, std::move (restored[static_cast<size_t> (stage)]));
+    {
+        const auto index = static_cast<size_t> (stage);
+        auditionRequested[index].store (false, std::memory_order_release);
+        auditionHome[index].store (0.0, std::memory_order_release);
+        auditionHead[index].store (0.0, std::memory_order_release);
+        auditionCommandVersion[index].fetch_add (1, std::memory_order_release);
+        enqueueRestoreRequest (stage, restoredPaths[index]);
+    }
 }
 
 juce::AudioProcessorParameter* PkConvAudioProcessor::getBypassParameter() const

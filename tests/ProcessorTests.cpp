@@ -254,9 +254,14 @@ void testSilentKernelAndStateRoundTrip()
     source.parameters.getParameter ("wetDry")->setValueNotifyingHost (0.25f);
     juce::MemoryBlock state;
     source.getStateInformation (state);
-    fileA.deleteFile();
-    fileB.deleteFile();
-
+    juce::MemoryInputStream pathState (state.getData(), state.getSize(), false);
+    juce::ignoreUnused (pathState.readString());
+    juce::ignoreUnused (pathState.readString());
+    const auto savedPath0 = pathState.readString();
+    const auto savedPath1 = pathState.readString();
+    check (savedPath0 == fileA.getFullPathName() && savedPath1 == fileB.getFullPathName()
+           && pathState.getNumBytesRemaining() == 0,
+           "saved kernel data contains only the two full paths after plug-in settings");
     PkConvAudioProcessor restored;
     restored.prepareToPlay (48000.0, 512);
     restored.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
@@ -267,10 +272,12 @@ void testSilentKernelAndStateRoundTrip()
     const auto restoredStage1 = restored.getKernelDisplayData (1);
     check (restored.getKernelDisplayData (0).channelCount == 2
            && restored.getKernelDisplayData (1).channelCount == 1,
-           "host state embeds and restores both active kernels without their source files");
+           "host state restores both kernels from their saved file paths");
     check (sameWaveformData (manualStage0, restoredStage0)
-           && sameWaveformData (manualStage1, restoredStage1),
-           "restored waveform samples, rates, and durations exactly match manual file loading");
+           && sameWaveformData (manualStage1, restoredStage1)
+           && restored.getKernelPath (0) == fileA.getFullPathName()
+           && restored.getKernelPath (1) == fileB.getFullPathName(),
+           "path restore regenerates waveform data and retains both absolute file paths");
     check (sameImage (renderWaveform (manualStage0), renderWaveform (restoredStage0))
            && sameImage (renderWaveform (manualStage1), renderWaveform (restoredStage1)),
            "waveforms rendered after editor creation exactly match manual-load appearance");
@@ -278,6 +285,29 @@ void testSilentKernelAndStateRoundTrip()
     check (restored.parameters.getRawParameterValue ("pluginOn")->load() < 0.5f
            && std::abs (restored.parameters.getRawParameterValue ("wetDry")->load() - 0.25f) < 0.01f,
            "host state restores Plugin On and Wet/Dry values");
+    fileB.deleteFile();
+    PkConvAudioProcessor oneMissing;
+    oneMissing.prepareToPlay (48000.0, 512);
+    oneMissing.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+    runUntil (oneMissing, [&] { return oneMissing.getKernelDisplayData (0).filename == "state-one.wav"
+                                      && oneMissing.getLastLoadError().contains ("Missing kernel:"); });
+    check (oneMissing.getKernelDisplayData (0).channelCount == 2
+           && oneMissing.getKernelDisplayData (1).channelCount == 0
+           && oneMissing.getKernelPath (1) == fileB.getFullPathName()
+           && oneMissing.getLastLoadError().contains (fileB.getFullPathName()),
+           "a missing path leaves only its stage empty, reports the absolute path, and remains saved for retry");
+    fileB.createDirectory();
+    oneMissing.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+    runUntil (oneMissing, [&] { return oneMissing.getLastLoadError().contains ("Kernel load failed:"); });
+    check (oneMissing.getKernelDisplayData (1).channelCount == 0
+           && oneMissing.getLastLoadError().contains (fileB.getFullPathName()),
+           "an existing non-file kernel path is reported as a load failure");
+    fileB.deleteRecursively();
+    writeAudioFile ("state-two.aif", true, makeConstantKernel (1, 16, 0.75f), 48000.0);
+    oneMissing.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+    runUntil (oneMissing, [&] { return oneMissing.getKernelDisplayData (1).filename == "state-two.aif"; });
+    check (oneMissing.getKernelDisplayData (1).channelCount == 1,
+           "a later patch reopen retries the retained missing path successfully");
 }
 
 void testWaveformUsesDecodedFileLevel()
@@ -435,7 +465,7 @@ void testDynamicDefaultsAndScanControls()
     juce::MemoryBlock completeState;
     processor.getStateInformation (completeState);
     juce::MemoryInputStream completeInput (completeState.getData(), completeState.getSize(), false);
-    const auto legacyMagic = completeInput.readString();
+    juce::ignoreUnused (completeInput.readString());
     const auto currentXmlText = completeInput.readString();
     auto parsedXml = juce::XmlDocument::parse (currentXmlText);
     const auto currentTree = parsedXml != nullptr ? juce::ValueTree::fromXml (*parsedXml) : juce::ValueTree();
@@ -449,15 +479,17 @@ void testDynamicDefaultsAndScanControls()
     const auto legacyXml = legacyTree.createXml();
     juce::MemoryBlock legacyState;
     juce::MemoryOutputStream legacyOutput (legacyState, false);
-    legacyOutput.writeString (legacyMagic);
+    legacyOutput.writeString ("PKCONV_STATE_1");
     legacyOutput.writeString (legacyXml != nullptr ? legacyXml->toString() : juce::String());
-    legacyOutput.writeBool (false);
-    legacyOutput.writeBool (false);
+    legacyOutput.writeBool (true);
+    legacyOutput.writeString ("legacy embedded bytes are ignored");
     legacyOutput.flush();
     PkConvAudioProcessor restoredLegacy;
     setRawParameter (restoredLegacy, "conv1Mode", 1.0f);
     setRawParameter (restoredLegacy, "conv1Window", 400.0f);
     restoredLegacy.setStateInformation (legacyState.getData(), static_cast<int> (legacyState.getSize()));
+    runUntil (restoredLegacy, [&] { return restoredLegacy.getKernelDisplayData (0).channelCount == 0
+                                         && restoredLegacy.getKernelDisplayData (1).channelCount == 0; });
     const auto* restoredLegacyMode = restoredLegacy.parameters.getRawParameterValue ("conv1Mode");
     const auto* restoredLegacyWindow = restoredLegacy.parameters.getRawParameterValue ("conv1Window");
     check (restoredLegacyMode != nullptr && restoredLegacyMode->load() < 0.5f
@@ -466,6 +498,9 @@ void testDynamicDefaultsAndScanControls()
                + juce::String (restoredLegacyMode != nullptr ? restoredLegacyMode->load() : -99.0f)
                + ", window="
                + juce::String (restoredLegacyWindow != nullptr ? restoredLegacyWindow->load() : -99.0f) + ")");
+    check (restoredLegacy.getKernelPath (0).isEmpty() && restoredLegacy.getKernelDisplayData (0).channelCount == 0
+           && restoredLegacy.getKernelDisplayData (1).channelCount == 0,
+           "legacy embedded kernels are ignored while other legacy settings restore");
 
     setRawParameter (processor, "conv1Speed", 0.0f);
     setRawParameter (processor, "conv2Speed", -2.25f);
@@ -1157,9 +1192,17 @@ void testKernelAuditionTransportAndState()
     restored.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
     restored.prepareToPlay (48000.0, 256);
     runUntil (restored, [&] { return restored.getKernelDisplayData (0).channelCount == 2; });
-    check (! restored.isAuditionPlaying (0) && std::abs (restored.getAuditionHome (0) - 0.010) < 1.0e-9
-           && std::abs (restored.getAuditionHead (0) - 0.010) < 1.0e-9,
-           "state restore embeds audition audio without its source file, restores PlayHome, and stays stopped");
+    check (! restored.isAuditionPlaying (0) && restored.getAuditionHome (0) == 0.0
+           && restored.getAuditionHead (0) == 0.0,
+           "patch reopen reloads by path, resets both audition markers, and stays stopped");
+
+    const auto replacement = writeAudioFile ("audition-replacement.wav", false,
+                                               makeConstantKernel (1, 1024, 0.1f), 48000.0);
+    processor.loadKernelFile (0, replacement);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (0).filename == "audition-replacement.wav"; });
+    check (! processor.isAuditionPlaying (0) && processor.getAuditionHome (0) == 0.0
+           && processor.getAuditionHead (0) == 0.0,
+           "successful kernel replacement stops preview and resets PlayHome and PlayHead");
 
     PkConvAudioProcessor mono;
     mono.prepareToPlay (48000.0, 256);
@@ -1176,6 +1219,105 @@ void testKernelAuditionTransportAndState()
     check (std::abs (monoOutput.getSample (0, 200) - 0.25f) < 2.0e-4f
            && std::abs (monoOutput.getSample (1, 200) - 0.25f) < 2.0e-4f,
            "mono audition duplicates to both stereo outputs at unity");
+}
+
+void testSerialParallelRouting()
+{
+    const auto kernelFile = writeAudioFile ("routing-two-tap.wav", false, makeTwoTapKernel (0.5f), 48000.0);
+    PkConvAudioProcessor serial;
+    PkConvAudioProcessor parallel;
+    serial.prepareToPlay (48000.0, 512);
+    check (juce::roundToInt (serial.parameters.getRawParameterValue ("routing")->load()) == 0,
+           "new instances default to Serial routing");
+    parallel.parameters.getParameter ("routing")->setValueNotifyingHost (1.0f);
+    parallel.prepareToPlay (48000.0, 512);
+    setRawParameter (serial, "wetDry", 1.0f);
+    setRawParameter (parallel, "wetDry", 1.0f);
+    for (int stage = 0; stage < 2; ++stage)
+    {
+        serial.loadKernelFile (stage, kernelFile);
+        parallel.loadKernelFile (stage, kernelFile);
+    }
+    runUntil (serial, [&] { return serial.getKernelDisplayData (0).channelCount == 1
+                                  && serial.getKernelDisplayData (1).channelCount == 1; });
+    runUntil (parallel, [&] { return parallel.getKernelDisplayData (0).channelCount == 1
+                                     && parallel.getKernelDisplayData (1).channelCount == 1; });
+    juce::MidiBuffer midi;
+    juce::AudioBuffer<float> serialOutput (2, 4096), parallelOutput (2, 4096);
+    serialOutput.clear();
+    parallelOutput.clear();
+    serialOutput.setSample (0, 0, 0.2f);
+    serialOutput.setSample (1, 0, 0.2f);
+    parallelOutput.setSample (0, 0, 0.2f);
+    parallelOutput.setSample (1, 0, 0.2f);
+    serial.processBlock (serialOutput, midi);
+    parallel.processBlock (parallelOutput, midi);
+    double difference = 0.0;
+    for (int sample = 0; sample < 4096; ++sample)
+        difference += std::abs (serialOutput.getSample (0, sample) - parallelOutput.getSample (0, sample));
+    check (difference > 0.02, "Serial cascades both kernels while Parallel averages their independent outputs");
+
+    PkConvAudioProcessor oneStage;
+    oneStage.parameters.getParameter ("routing")->setValueNotifyingHost (1.0f);
+    oneStage.prepareToPlay (48000.0, 512);
+    setRawParameter (oneStage, "wetDry", 1.0f);
+    oneStage.loadKernelFile (0, kernelFile);
+    runUntil (oneStage, [&] { return oneStage.getKernelDisplayData (0).channelCount == 1; });
+    juce::AudioBuffer<float> oneStageOutput (2, 4096);
+    oneStageOutput.clear();
+    oneStageOutput.setSample (0, 0, 0.2f);
+    oneStageOutput.setSample (1, 0, 0.2f);
+    oneStage.processBlock (oneStageOutput, midi);
+    double singleDifference = 0.0;
+    for (int sample = 0; sample < 4096; ++sample)
+        singleDifference += std::abs (oneStageOutput.getSample (0, sample)
+                                      - parallelOutput.getSample (0, sample));
+    check (singleDifference < 1.0e-3,
+           "Parallel uses a lone loaded stage at full gain without averaging against an empty stage");
+
+    PkConvAudioProcessor emptyParallel;
+    emptyParallel.parameters.getParameter ("routing")->setValueNotifyingHost (1.0f);
+    emptyParallel.prepareToPlay (48000.0, 512);
+    setRawParameter (emptyParallel, "wetDry", 1.0f);
+    juce::AudioBuffer<float> emptyOutput (2, 1024);
+    emptyOutput.clear();
+    emptyOutput.setSample (0, 0, 0.2f);
+    emptyOutput.setSample (1, 0, 0.2f);
+    emptyParallel.processBlock (emptyOutput, midi);
+    check (std::abs (emptyOutput.getSample (0, emptyParallel.getLatencySamples()) - 0.2f) < 2.0e-3f,
+           "Parallel preserves the empty-stage dry behavior when neither kernel is loaded");
+
+    juce::MemoryBlock saved;
+    parallel.getStateInformation (saved);
+    PkConvAudioProcessor restored;
+    restored.setStateInformation (saved.getData(), static_cast<int> (saved.getSize()));
+    const auto* routing = restored.parameters.getRawParameterValue ("routing");
+    check (routing != nullptr && juce::roundToInt (routing->load()) == 1,
+           "Parallel routing choice is included in saved plug-in settings");
+}
+
+void testRoutingSelectorAlignment()
+{
+    PkConvAudioProcessor processor;
+    std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+    auto alignedAtSize = [&] (int width, int height)
+    {
+        editor->setSize (width, height);
+        auto* serial = findNamedComponent (*editor, "routingSerial");
+        auto* parallel = findNamedComponent (*editor, "routingParallel");
+        auto* staticButton = findNamedComponent (*editor, "convolutionType1Static");
+        auto* dspLabel = findNamedComponent (*editor, "dspLoadLabel");
+        if (serial == nullptr || parallel == nullptr || staticButton == nullptr || dspLabel == nullptr)
+            return false;
+        const auto pairCentre = (serial->getX() + parallel->getRight()) / 2;
+        return std::abs (pairCentre - width / 2) <= 1
+            && std::abs (serial->getBounds().getCentreY() - dspLabel->getBounds().getCentreY()) <= 1
+            && serial->getWidth() == staticButton->getWidth()
+            && serial->getHeight() == staticButton->getHeight()
+            && serial->getRight() == parallel->getX();
+    };
+    check (alignedAtSize (1248, 660) && alignedAtSize (1080, 624),
+           "Serial/Parallel selector matches Static/Dynamic button sizing and stays centered at normal and minimum editor sizes");
 }
 }
 
@@ -1199,6 +1341,8 @@ int main()
     testWaveformTimeAxisTicks();
     testBypassSerialPathAndLimiter();
     testKernelAuditionTransportAndState();
+    testSerialParallelRouting();
+    testRoutingSelectorAlignment();
     std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
     return failures == 0 ? 0 : 1;
 }

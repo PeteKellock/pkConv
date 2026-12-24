@@ -302,9 +302,16 @@ void KernelWaveform::resized()
     area.removeFromTop (ui (22));
     const auto labelHeight = ui (18);
     const auto plotBottom = area.getBottom() - labelHeight - ui (6);
-    const auto diameter = ui (21);
-    auditionButton.setBounds (getWidth() - ui (12) - diameter,
-                              plotBottom - ui (2) - diameter, diameter, diameter);
+    const auto previousDiameter = ui (21);
+    const auto diameter = juce::roundToInt (static_cast<float> (previousDiameter) * 1.5f);
+    const auto previousX = getWidth() - ui (12) - previousDiameter;
+    const auto previousY = plotBottom - ui (2) - previousDiameter;
+    const auto diameterF = static_cast<float> (diameter);
+    const auto previousDiameterF = static_cast<float> (previousDiameter);
+    const auto centreX = static_cast<float> (previousX) + previousDiameterF * 0.5f - 8.0f;
+    const auto centreY = static_cast<float> (previousY) + previousDiameterF * 0.5f;
+    auditionButton.setBounds (juce::roundToInt (centreX - diameterF * 0.5f),
+                              juce::roundToInt (centreY - diameterF * 0.5f), diameter, diameter);
     auditionButton.setEnabled (data.channelCount > 0 && data.waveform != nullptr);
 }
 
@@ -323,14 +330,18 @@ void KernelWaveform::mouseDown (const juce::MouseEvent& event)
     repaint();
 }
 
-void KernelWaveform::setData (PkConvAudioProcessor::KernelDisplayData dataIn)
+void KernelWaveform::setData (PkConvAudioProcessor::KernelDisplayData dataIn,
+                              juce::String loadErrorIn)
 {
+    const auto loadErrorChanged = loadError != loadErrorIn;
+    loadError = std::move (loadErrorIn);
     if (data.waveform == dataIn.waveform
         && std::abs (data.durationSeconds - dataIn.durationSeconds) < 1.0e-12
         && data.channelCount == dataIn.channelCount)
     {
         data = std::move (dataIn);
         auditionButton.setEnabled (data.channelCount > 0 && data.waveform != nullptr);
+        if (loadErrorChanged) repaint();
         return;
     }
 
@@ -355,8 +366,12 @@ void KernelWaveform::paint (juce::Graphics& g)
     if (data.channelCount == 0 || data.durationSeconds <= 0.0)
     {
         g.setColour (secondaryTextColour);
-        g.setFont (uiFont (16.0f));
-        g.drawText ("No kernel loaded", area, juce::Justification::centred);
+        g.setFont (uiFont (loadError.isEmpty() ? 16.0f : 14.0f));
+        if (loadError.isEmpty())
+            g.drawText ("No kernel loaded", area, juce::Justification::centred);
+        else
+            g.drawFittedText (loadError, area.reduced (ui (10), ui (6)),
+                              juce::Justification::centred, 8, 0.85f);
         return;
     }
 
@@ -499,12 +514,30 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
     configureLabel (wetDryValue, "100%", 17.0f);
     wetDryValue.setJustificationType (juce::Justification::centredRight);
     configureLabel (dspLoadLabel, "DSP Load: 0.0%", 20.0f);
+    dspLoadLabel.setName ("dspLoadLabel");
     const std::array<juce::Component*, 7> headerComponents {
         &titleLabel, &descriptionLabel, &buildTimestampLabel, &pluginOnToggle,
         &wetDryLabel, &wetDryValue, &dspLoadLabel
     };
     for (auto* component : headerComponents)
         addAndMakeVisible (*component);
+    const auto* routing = audioProcessor.parameters.getRawParameterValue ("routing");
+    for (int option = 0; option < 2; ++option)
+    {
+        auto& button = routingButtons[static_cast<size_t> (option)];
+        button.setName (option == 0 ? "routingSerial" : "routingParallel");
+        button.setClickingTogglesState (true);
+        button.setRadioGroupId (5);
+        button.setToggleState (routing != nullptr && juce::roundToInt (routing->load()) == option,
+                               juce::dontSendNotification);
+        button.onClick = [this, option]
+        {
+            if (auto* parameter = audioProcessor.parameters.getParameter ("routing"))
+                parameter->setValueNotifyingHost (parameter->convertTo0to1 (static_cast<float> (option)));
+            updateRoutingControls();
+        };
+        addAndMakeVisible (button);
+    }
 
     pluginOnToggle.setName ("pluginOn");
     wetDrySlider.setName ("wetDry");
@@ -788,6 +821,15 @@ void PkConvAudioProcessorEditor::resized()
                 controls.removeFromTop (sliderGap);
         }
     }
+    const auto routeButtonWidth = juce::jmax (ui (1), convolutionTypeButtons[0][0].getWidth());
+    const auto routeCentre = stageGroups[0].getRight() + (stageGroups[1].getX() - stageGroups[0].getRight()) / 2;
+    const auto routeWidth = routeButtonWidth * 2;
+    const auto routeButtonHeight = convolutionTypeButtons[0][0].getHeight();
+    const auto routeY = dspLoadLabel.getBounds().getCentreY() - routeButtonHeight / 2;
+    for (int option = 0; option < 2; ++option)
+        routingButtons[static_cast<size_t> (option)].setBounds (
+            routeCentre - routeWidth / 2 + option * routeButtonWidth, routeY,
+            routeButtonWidth, routeButtonHeight);
 }
 
 juce::ApplicationProperties& PkConvAudioProcessorEditor::getApplicationProperties()
@@ -851,7 +893,7 @@ void PkConvAudioProcessorEditor::updateStageDisplay (int stage)
     filenameLabels[index].setText (fitFilename (data.filename, font,
         static_cast<float> (filenameLabels[index].getWidth())), juce::dontSendNotification);
     filenameLabels[index].setTooltip (data.filename);
-    waveforms[index]->setData (data);
+    waveforms[index]->setData (data, audioProcessor.getKernelLoadError (stage));
 }
 
 void PkConvAudioProcessorEditor::updateDynamicControls (int stage)
@@ -885,6 +927,15 @@ void PkConvAudioProcessorEditor::updateDynamicControls (int stage)
         dynamicValueLabels[index][control].setColour (juce::Label::textColourId,
             primaryTextColour.withMultipliedAlpha (textAlpha));
     }
+}
+
+void PkConvAudioProcessorEditor::updateRoutingControls()
+{
+    const auto* value = audioProcessor.parameters.getRawParameterValue ("routing");
+    const auto selected = value != nullptr ? juce::jlimit (0, 1, juce::roundToInt (value->load())) : 0;
+    for (int option = 0; option < 2; ++option)
+        routingButtons[static_cast<size_t> (option)].setToggleState (
+            option == selected, juce::dontSendNotification);
 }
 
 void PkConvAudioProcessorEditor::updateDynamicValueDisplay (int stage, int control)
@@ -949,6 +1000,7 @@ void PkConvAudioProcessorEditor::timerCallback()
     wetDryValue.setText (juce::String (juce::roundToInt (wet * 100.0f)) + "%", juce::dontSendNotification);
     dspLoadLabel.setText ("DSP Load: " + juce::String (audioProcessor.getDspLoad(), 1) + "%",
                           juce::dontSendNotification);
+    updateRoutingControls();
     updateStageDisplay (0);
     updateStageDisplay (1);
     const auto error = audioProcessor.getLastLoadError();

@@ -69,6 +69,8 @@ public:
     double getAuditionHead (int stage) const noexcept;
     double getAuditionHome (int stage) const noexcept;
     bool isAuditionPlaying (int stage) const noexcept;
+    juce::String getKernelPath (int stage) const;
+    juce::String getKernelLoadError (int stage) const;
     juce::String getLastLoadError() const;
     bool waitForKernelRequests (int timeoutMilliseconds);
     static juce::String dynamicParameterId (int stage, const juce::String& control);
@@ -82,9 +84,11 @@ private:
     {
         juce::AudioBuffer<float> samples;
         juce::String filename;
+        juce::String fullPath;
         double sampleRate = 0.0;
         double maxChannelEnergy = 0.0;
         std::shared_ptr<const WaveformData> displayWaveform;
+        std::shared_ptr<const juce::AudioBuffer<float>> auditionAudio;
         double displaySampleRate = 0.0;
         int displayChannelCount = 0;
     };
@@ -96,9 +100,10 @@ private:
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     void enqueueFileRequest (int stage, juce::File file);
+    void enqueueRestoreRequest (int stage, juce::String path);
     void enqueueBufferRequest (int stage, KernelSnapshot snapshot);
     void enqueueClearRequest (int stage);
-    void updateSnapshotFromPayload (const InstallPayload& payload);
+    bool updateSnapshotFromPayload (const InstallPayload& payload);
     void retirePayloadFromAudioThread (int stage, InstallPayload* payload) noexcept;
     void processLimiter (juce::AudioBuffer<float>& buffer, int startSample, int numSamples) noexcept;
     void updateDspLoad (std::chrono::steady_clock::time_point blockStart, int samples) noexcept;
@@ -135,6 +140,8 @@ private:
     mutable std::mutex snapshotMutex;
     std::array<KernelSnapshot, 2> snapshots;
     std::array<KernelDisplayData, 2> displayData;
+    std::array<juce::String, 2> kernelPaths;
+    std::array<juce::String, 2> kernelLoadErrors;
     juce::String lastLoadError;
     mutable std::mutex preparationMutex;
     std::atomic<int> outstandingRequests { 0 };
@@ -142,6 +149,7 @@ private:
     juce::AudioBuffer<float> dryBuffer;
     juce::AudioBuffer<float> stageOldBuffer;
     juce::AudioBuffer<float> stageNewBuffer;
+    juce::AudioBuffer<float> parallelStageOneBuffer;
     juce::SmoothedValue<float> wetDrySmoother;
     std::vector<float> limiterPeakValues;
     std::vector<std::uint64_t> limiterPeakIndices;
@@ -159,6 +167,10 @@ private:
     int activeChannels = 2;
     std::atomic<float> dspLoadPercent { 0.0f };
     float smoothedDspLoadPercent = 0.0f;
+    int routingMode = 0;
+    int routingTarget = 0;
+    int routingFadePhase = 0;
+    int routingFadeProgress = 0;
 
     friend class KernelWorker;
 };
