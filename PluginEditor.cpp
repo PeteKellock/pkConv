@@ -555,7 +555,8 @@ void KernelWaveform::paint (juce::Graphics& g)
 PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& processorIn)
     : AudioProcessorEditor (&processorIn), audioProcessor (processorIn),
       pluginOnAttachment (audioProcessor.parameters, "pluginOn", pluginOnToggle),
-      wetDryAttachment (audioProcessor.parameters, "wetDry", wetDrySlider)
+      wetDryAttachment (audioProcessor.parameters, "wetDry", wetDrySlider),
+      blockSizeAttachment (audioProcessor.parameters, "blockSize", blockSizeSlider)
 {
     setLookAndFeel (&lookAndFeel);
     setOpaque (true);
@@ -601,10 +602,35 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
     wetDrySlider.setColour (juce::Slider::backgroundColourId, inactiveTrackColour);
     addAndMakeVisible (wetDrySlider);
 
+    constexpr auto blockSizeTooltip =
+        "Uniform partition block size for both Static convolution stages. Dynamic convolution is unaffected.";
+    configureLabel (blockSizeLabel, "Block Size", 18.0f);
+    blockSizeLabel.setName ("blockSizeLabel");
+    blockSizeLabel.setTooltip (blockSizeTooltip);
+    configureLabel (blockSizeValue, "256", 17.0f);
+    blockSizeValue.setName ("blockSizeValue");
+    blockSizeValue.setJustificationType (juce::Justification::centredRight);
+    blockSizeValue.setTooltip (blockSizeTooltip);
+    addAndMakeVisible (blockSizeLabel);
+    addAndMakeVisible (blockSizeValue);
+    blockSizeSlider.setName ("blockSize");
+    blockSizeSlider.setSliderStyle (juce::Slider::LinearHorizontal);
+    blockSizeSlider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+    blockSizeSlider.setRange (0.0, 8.0, 1.0);
+    blockSizeSlider.setColour (juce::Slider::trackColourId, accentColour);
+    blockSizeSlider.setColour (juce::Slider::backgroundColourId, inactiveTrackColour);
+    blockSizeSlider.setColour (juce::Slider::thumbColourId, juce::Colour (0xffe1e4e8));
+    blockSizeSlider.setChangeNotificationOnlyOnRelease (true);
+    blockSizeSlider.setTooltip (blockSizeTooltip);
+    blockSizeSlider.onValueChange = [this] { updateBlockSizeValueDisplay(); };
+    addAndMakeVisible (blockSizeSlider);
+    updateBlockSizeValueDisplay();
+
     for (int stage = 0; stage < 2; ++stage)
     {
         auto i = static_cast<size_t> (stage);
         stageGroups[i].setText ("Convolution " + juce::String (stage + 1));
+        stageGroups[i].setName ("stageGroup" + juce::String (stage + 1));
         addAndMakeVisible (stageGroups[i]);
         loadButtons[i].setName ("loadKernel" + juce::String (stage + 1));
         clearButtons[i].setName ("clearKernel" + juce::String (stage + 1));
@@ -806,7 +832,8 @@ void PkConvAudioProcessorEditor::resized()
         filenameLabels[static_cast<size_t> (stage)].setBounds (buttonRow.reduced (0, ui (5)));
 
         inner.removeFromTop (ui (6));
-        auto controls = inner.removeFromBottom (ui (172));
+        auto controls = inner.removeFromBottom (ui (182));
+        controls.setHeight (ui (198));
         inner.removeFromBottom (ui (6));
         waveforms[static_cast<size_t> (stage)]->setBounds (inner);
 
@@ -849,19 +876,34 @@ void PkConvAudioProcessorEditor::resized()
         controls.removeFromTop (ui (4));
         const auto sliderRowHeight = ui (34);
         const auto sliderGap = ui (4);
-        const auto sliderStackHeight = sliderRowHeight * 3 + sliderGap * 2;
+        const auto sliderStackHeight = sliderRowHeight * 4 + sliderGap * 3;
         controls.removeFromTop (juce::jmax (0, (controls.getHeight() - sliderStackHeight) / 2));
+        const auto labelX = controls.getX() + ui (28);
+        const auto longestLabelWidth = juce::roundToInt (
+            juce::GlyphArrangement::getStringWidth (
+                dynamicSliderLabels[index][0].getFont(), dynamicSliderLabels[index][0].getText()));
+        const auto valueWidth = ui (72);
+        const auto valueRightInset = ui (12);
+        const auto valueX = controls.getRight() - valueRightInset - valueWidth;
+        if (stage == 0)
+        {
+            auto row = controls.removeFromTop (sliderRowHeight);
+            blockSizeLabel.setBounds (labelX, row.getY(), longestLabelWidth, row.getHeight());
+            blockSizeValue.setBounds (valueX, row.getY(), valueWidth, row.getHeight());
+            const auto trackX = labelX + longestLabelWidth + 2;
+            const auto trackRight = valueX - 1 + ui (20);
+            blockSizeSlider.setBounds (trackX, row.getY(),
+                                       juce::jmax (1, trackRight - trackX), row.getHeight());
+        }
+        else
+        {
+            controls.removeFromTop (sliderRowHeight);
+        }
+        controls.removeFromTop (sliderGap);
         for (int control = 0; control < 3; ++control)
         {
             auto row = controls.removeFromTop (sliderRowHeight);
             const auto controlIndex = static_cast<size_t> (control);
-            const auto labelX = row.getX() + ui (28);
-            const auto longestLabelWidth = juce::roundToInt (
-                juce::GlyphArrangement::getStringWidth (
-                    dynamicSliderLabels[index][0].getFont(), dynamicSliderLabels[index][0].getText()));
-            const auto valueWidth = ui (72);
-            const auto valueRightInset = ui (12);
-            const auto valueX = row.getRight() - valueRightInset - valueWidth;
             dynamicSliderLabels[index][controlIndex].setBounds (
                 labelX, row.getY(), longestLabelWidth, row.getHeight());
             dynamicValueLabels[index][controlIndex].setBounds (
@@ -1009,9 +1051,18 @@ void PkConvAudioProcessorEditor::updateDynamicValueDisplay (int stage, int contr
         text, juce::dontSendNotification);
 }
 
+void PkConvAudioProcessorEditor::updateBlockSizeValueDisplay()
+{
+    static const juce::StringArray values { "64", "128", "256", "512", "1K", "2K", "4K", "8K", "16K" };
+    const auto index = juce::jlimit (0, values.size() - 1,
+                                     juce::roundToInt (blockSizeSlider.getValue()));
+    blockSizeValue.setText (values[index], juce::dontSendNotification);
+}
+
 void PkConvAudioProcessorEditor::timerCallback()
 {
     syncingDynamicControls = true;
+    updateBlockSizeValueDisplay();
     for (int stage = 0; stage < 2; ++stage)
     {
         const auto index = static_cast<size_t> (stage);

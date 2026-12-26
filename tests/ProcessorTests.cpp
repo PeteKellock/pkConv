@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
 
+#include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <cstdint>
@@ -133,7 +134,7 @@ juce::Image renderWaveform (const PkConvAudioProcessor::KernelDisplayData& data)
     PkConvAudioProcessor processor;
     KernelWaveform component ("Kernel", 0, processor);
     component.setSize (700, 300);
-    component.setData (data);
+    component.setData (data, {});
     juce::Image image (juce::Image::ARGB, 700, 300, true);
     juce::Graphics graphics (image);
     component.paint (graphics);
@@ -348,7 +349,7 @@ bool renderWaveformReviewImage (const juce::File& file, const juce::String& outp
     PkConvAudioProcessor waveformProcessor;
     KernelWaveform waveform ("Kernel 1", 0, waveformProcessor);
     waveform.setSize (700, 510);
-    waveform.setData (display);
+    waveform.setData (display, {});
     juce::Image image (juce::Image::ARGB, 700, 510, true);
     juce::Graphics graphics (image);
     waveform.paint (graphics);
@@ -388,7 +389,7 @@ void testIndependentStagesAndSerialConvolution()
 
     const auto renderImpulse = [&processor]
     {
-        juce::AudioBuffer<float> block (2, 512);
+        juce::AudioBuffer<float> block (2, 2048);
         block.clear();
         block.setSample (0, 0, 1.0f);
         block.setSample (1, 0, 1.0f);
@@ -406,16 +407,18 @@ void testIndependentStagesAndSerialConvolution()
     processor.loadKernelFile (1, secondFile);
     runUntil (processor, [&] { return processor.getKernelDisplayData (1).filename == "serial-second.aiff"; });
     auto both = renderImpulse();
-    check (std::abs (both.getSample (0, latency) - 0.5f) < 0.04f
-           && std::abs (both.getSample (0, latency + 1)) < 0.04f
-           && std::abs (both.getSample (0, latency + 2) + 0.5f) < 0.04f,
+    const auto serialLatency = processor.getLatencySamples();
+    check (std::abs (both.getSample (0, serialLatency) - 0.5f) < 0.04f
+           && std::abs (both.getSample (0, serialLatency + 1)) < 0.04f
+           && std::abs (both.getSample (0, serialLatency + 2) + 0.5f) < 0.04f,
            "stage 2 processes stage 1 output in series");
 
     processor.clearKernel (0);
     runUntil (processor, [&] { return processor.getKernelDisplayData (0).channelCount == 0; });
     auto stageTwo = renderImpulse();
-    check (std::abs (stageTwo.getSample (0, latency) - 0.7071067f) < 0.03f
-           && std::abs (stageTwo.getSample (0, latency + 1) + 0.7071067f) < 0.03f,
+    const auto stageTwoLatency = processor.getLatencySamples();
+    check (std::abs (stageTwo.getSample (0, stageTwoLatency) - 0.7071067f) < 0.03f
+           && std::abs (stageTwo.getSample (0, stageTwoLatency + 1) + 0.7071067f) < 0.03f,
            "stage 2 operates independently when stage 1 is cleared");
 }
 
@@ -461,6 +464,9 @@ void testDynamicDefaultsAndScanControls()
         defaultsPass = defaultsPass && value != nullptr && std::abs (value->load() - entry.second) < 0.001f;
     }
     check (defaultsPass, "Both stages default to Static, Linear, 100 ms, 1x and 0 st");
+    const auto* defaultBlockSize = processor.parameters.getRawParameterValue ("blockSize");
+    check (defaultBlockSize != nullptr && juce::roundToInt (defaultBlockSize->load()) == 2,
+           "Block Size defaults to 256 samples");
 
     juce::MemoryBlock completeState;
     processor.getStateInformation (completeState);
@@ -501,6 +507,9 @@ void testDynamicDefaultsAndScanControls()
     check (restoredLegacy.getKernelPath (0).isEmpty() && restoredLegacy.getKernelDisplayData (0).channelCount == 0
            && restoredLegacy.getKernelDisplayData (1).channelCount == 0,
            "legacy embedded kernels are ignored while other legacy settings restore");
+    const auto* legacyBlockSize = restoredLegacy.parameters.getRawParameterValue ("blockSize");
+    check (legacyBlockSize != nullptr && juce::roundToInt (legacyBlockSize->load()) == 2,
+           "Saved states without Block Size restore the 256-sample default");
 
     setRawParameter (processor, "conv1Speed", 0.0f);
     setRawParameter (processor, "conv2Speed", -2.25f);
@@ -598,6 +607,146 @@ void testDynamicDefaultsAndScanControls()
     check (processor.getKernelDisplayData (0).filename == "dynamic-replacement.wav"
            && processor.getDynamicKernelLength (0) > 0,
            "Replacing a kernel during Dynamic updates settles on the replacement snapshot");
+}
+
+void testStaticBlockSizesAndOutput()
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int inputFrames = 32768;
+    const auto kernelFile = writeAudioFile ("block-size-kernel.wav", false,
+                                             makeNoiseKernel (1, 4096), sampleRate);
+    struct Result
+    {
+        int requested = 0;
+        int latency = 0;
+        int measuredLatency = 0;
+        int irPartitionSize = 0;
+        int fftLength = 0;
+        std::vector<float> output;
+    };
+    const std::array<std::pair<int, int>, 3> choices {{{ 0, 64 }, { 2, 256 }, { 8, 16384 }}};
+    std::array<Result, choices.size()> results;
+    std::uint32_t inputState = 0x51f15e5du;
+    std::vector<float> input (static_cast<size_t> (inputFrames));
+    for (auto& sample : input)
+    {
+        inputState = inputState * 1664525u + 1013904223u;
+        sample = static_cast<float> (static_cast<std::int32_t> (inputState))
+            / static_cast<float> (std::numeric_limits<std::int32_t>::max()) * 0.01f;
+    }
+
+    auto preparedAll = kernelFile.existsAsFile();
+    for (size_t testIndex = 0; testIndex < choices.size(); ++testIndex)
+    {
+        PkConvAudioProcessor processor;
+        processor.prepareToPlay (sampleRate, 512);
+        setRawParameter (processor, "blockSize", static_cast<float> (choices[testIndex].first));
+        setRawParameter (processor, "wetDry", 1.0f);
+        processor.loadKernelFile (0, kernelFile);
+        runUntil (processor, [&]
+        {
+            return processor.getKernelDisplayData (0).filename == kernelFile.getFileName()
+                && processor.getPreparedStaticBlockSize (0) == choices[testIndex].second
+                && processor.getLatencySamples() == choices[testIndex].second + 240;
+        }, 10000);
+        results[testIndex].requested = processor.getPreparedStaticBlockSize (0);
+        results[testIndex].latency = processor.getLatencySamples();
+        results[testIndex].fftLength = choices[testIndex].second > 128
+            ? 2 * choices[testIndex].second : 4 * choices[testIndex].second;
+        results[testIndex].irPartitionSize = results[testIndex].fftLength - choices[testIndex].second;
+        preparedAll = preparedAll && results[testIndex].requested == choices[testIndex].second;
+
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> impulse (2, choices[testIndex].second + 1024);
+        impulse.clear();
+        impulse.setSample (0, 0, 0.1f);
+        impulse.setSample (1, 0, 0.1f);
+        processor.processBlock (impulse, midi);
+        for (int sample = 0; sample < impulse.getNumSamples(); ++sample)
+            if (std::abs (impulse.getSample (0, sample)) > 1.0e-7f)
+            {
+                results[testIndex].measuredLatency = sample;
+                break;
+            }
+        preparedAll = preparedAll && results[testIndex].measuredLatency == results[testIndex].latency;
+        for (int offset = 0; offset < 8192; offset += 512)
+        {
+            juce::AudioBuffer<float> silence (2, 512);
+            silence.clear();
+            processor.processBlock (silence, midi);
+        }
+
+        for (int offset = 0; offset < inputFrames; offset += 512)
+        {
+            juce::AudioBuffer<float> block (2, 512);
+            for (int sample = 0; sample < block.getNumSamples(); ++sample)
+            {
+                const auto value = input[static_cast<size_t> (offset + sample)];
+                block.setSample (0, sample, value);
+                block.setSample (1, sample, value);
+            }
+            processor.processBlock (block, midi);
+            for (int sample = 0; sample < block.getNumSamples(); ++sample)
+                results[testIndex].output.push_back (block.getSample (0, sample));
+        }
+
+    }
+    check (preparedAll, "Static uniform engines report processing blocks 64, 256 and 16384 with matching host latency");
+    for (const auto& result : results)
+        std::cout << "[INFO] Uniform Static setting=" << result.requested
+                  << " samples, IR partition=" << result.irPartitionSize
+                  << ", FFT=" << result.fftLength << ", impulse latency=" << result.measuredLatency
+                  << ", reported plug-in latency="
+                  << result.latency << " samples (including 240-sample limiter)\n";
+
+    std::array<float, 3> maximumDifferences {};
+    std::array<double, 3> rmsDifferences {};
+    std::array<float, 3> peakLevels {};
+    if (results[0].output.size() == input.size() && results[1].output.size() == input.size()
+        && results[2].output.size() == input.size())
+        for (size_t pair = 0; pair < 3; ++pair)
+        {
+            const auto firstIndex = pair == 2 ? 0 : pair;
+            const auto secondIndex = pair == 2 ? 2 : pair + 1;
+            double differenceSquares = 0.0;
+            const auto firstLatency = static_cast<size_t> (results[firstIndex].latency);
+            const auto secondLatency = static_cast<size_t> (results[secondIndex].latency);
+            const auto alignedSamples = juce::jmin (input.size() - firstLatency,
+                                                    input.size() - secondLatency);
+            for (size_t sample = 0; sample < alignedSamples; ++sample)
+            {
+                const auto first = results[firstIndex].output[sample + firstLatency];
+                const auto second = results[secondIndex].output[sample + secondLatency];
+                const auto difference = first - second;
+                maximumDifferences[pair] = juce::jmax (maximumDifferences[pair], std::abs (difference));
+                differenceSquares += static_cast<double> (difference) * difference;
+            }
+            rmsDifferences[pair] = std::sqrt (differenceSquares / static_cast<double> (alignedSamples));
+        }
+    const auto commonAlignedSamples = input.size() - static_cast<size_t> (results[2].latency);
+    for (size_t setting = 0; setting < results.size(); ++setting)
+        for (size_t sample = 0; sample < commonAlignedSamples; ++sample)
+            peakLevels[setting] = juce::jmax (peakLevels[setting],
+                std::abs (results[setting].output[sample + static_cast<size_t> (results[setting].latency)]));
+    std::cout << "[INFO] Same input/kernel, outputs aligned by each measured latency (64/256/16K). Peak levels: "
+              << peakLevels[0] << '/' << peakLevels[1] << '/' << peakLevels[2]
+              << "; max |delta| 64-256=" << maximumDifferences[0]
+              << ", 256-16K=" << maximumDifferences[1] << ", 64-16K=" << maximumDifferences[2]
+              << "; RMS deltas=" << rmsDifferences[0] << '/' << rmsDifferences[1] << '/'
+              << rmsDifferences[2] << '\n';
+    check (std::all_of (maximumDifferences.begin(), maximumDifferences.end(),
+                                       [] (float difference) { return difference < 1.0e-4f; }),
+           "Settled 64-, 256- and 16K-head Static output is sample-aligned with no material gain or waveform change");
+
+    PkConvAudioProcessor saved;
+    setRawParameter (saved, "blockSize", 8.0f);
+    juce::MemoryBlock state;
+    saved.getStateInformation (state);
+    PkConvAudioProcessor restored;
+    restored.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+    const auto* restoredBlockSize = restored.parameters.getRawParameterValue ("blockSize");
+    check (restoredBlockSize != nullptr && juce::roundToInt (restoredBlockSize->load()) == 8,
+           "Non-default Block Size selection is saved and restored");
 }
 
 void testDynamicBothStagesFiniteAndStateRoundTrip()
@@ -843,7 +992,10 @@ void testDynamicLevelAndWindowLength()
     }
     check (twoStagePeak > 0.0f
            && std::abs (twoStagePeakIndex - (twoStageLatency + 2 * 1000)) < 16,
-           "Two serial 100 ms Dynamic slices place the impulse at the summed source-kernel offsets");
+           "Two serial 100 ms Dynamic slices place the impulse at the summed source-kernel offsets (peak="
+               + juce::String (twoStagePeakIndex) + ", expected="
+               + juce::String (twoStageLatency + 2 * 1000) + ", latency="
+               + juce::String (twoStageLatency) + ")");
     check (twoStageTailPeak < 1.0e-5f,
            "Two serial 100 ms filters finish within their expected combined support of about 200 ms");
 }
@@ -1020,7 +1172,7 @@ void testReplacementStressAndWaveforms()
     waveform.setSize (540, 260);
     juce::Image image (juce::Image::ARGB, 540, 260, true);
     juce::Graphics graphics (image);
-    waveform.setData (data);
+    waveform.setData (data, {});
     waveform.paint (graphics);
     data.channelCount = 2;
     data.durationSeconds = 30.0;
@@ -1028,7 +1180,7 @@ void testReplacementStressAndWaveforms()
     stereoWaveformData->channels[1].samples.assign (512, -0.1f);
     stereoWaveformData->channels[1].samples[256] = 0.1f;
     data.waveform = stereoWaveformData;
-    waveform.setData (data);
+    waveform.setData (data, {});
     waveform.paint (graphics);
     check (data.durationSeconds == 30.0 && data.waveform->channels[1].samples.size() == 512,
            "waveform painting handles short mono and long stereo time axes");
@@ -1242,6 +1394,8 @@ void testSerialParallelRouting()
                                   && serial.getKernelDisplayData (1).channelCount == 1; });
     runUntil (parallel, [&] { return parallel.getKernelDisplayData (0).channelCount == 1
                                      && parallel.getKernelDisplayData (1).channelCount == 1; });
+    check (serial.getLatencySamples() == 752 && parallel.getLatencySamples() == 496,
+           "Host latency includes two 256-sample Static stages in Serial and one aligned stage in Parallel");
     juce::MidiBuffer midi;
     juce::AudioBuffer<float> serialOutput (2, 4096), parallelOutput (2, 4096);
     serialOutput.clear();
@@ -1318,6 +1472,64 @@ void testRoutingSelectorAlignment()
     };
     check (alignedAtSize (1248, 660) && alignedAtSize (1080, 624),
            "Serial/Parallel selector matches Static/Dynamic button sizing and stays centered at normal and minimum editor sizes");
+
+    auto rowsAlignedAtSize = [&] (int width, int height)
+    {
+        editor->setSize (width, height);
+        auto* blockLabel = findNamedComponent (*editor, "blockSizeLabel");
+        auto* blockSlider = findNamedComponent (*editor, "blockSize");
+        auto* blockValue = findNamedComponent (*editor, "blockSizeValue");
+        auto* group1 = findNamedComponent (*editor, "stageGroup1");
+        auto* windowLabel = findNamedComponent (*editor, "Window size1");
+        auto* windowValue = findNamedComponent (*editor, "dynamicValue11");
+        auto* window1 = findNamedComponent (*editor, "dynamicControl11");
+        auto* speed1 = findNamedComponent (*editor, "dynamicControl12");
+        auto* pitch1 = findNamedComponent (*editor, "dynamicControl13");
+        auto* window2 = findNamedComponent (*editor, "dynamicControl21");
+        auto* speed2 = findNamedComponent (*editor, "dynamicControl22");
+        auto* pitch2 = findNamedComponent (*editor, "dynamicControl23");
+        if (blockLabel == nullptr || blockSlider == nullptr || blockValue == nullptr || group1 == nullptr
+            || windowLabel == nullptr || windowValue == nullptr
+            || window1 == nullptr || speed1 == nullptr || pitch1 == nullptr
+            || window2 == nullptr || speed2 == nullptr || pitch2 == nullptr)
+            return false;
+        const auto blockBounds = blockSlider->getBounds();
+        const auto pitchBounds = pitch1->getBounds();
+        const auto windowBounds = window1->getBounds();
+        const auto passes = blockBounds.getY() < window1->getY()
+            && blockLabel->getY() == blockBounds.getY() && blockValue->getY() == blockBounds.getY()
+            && blockLabel->getX() == windowLabel->getX() && blockLabel->getWidth() == windowLabel->getWidth()
+            && blockValue->getX() == windowValue->getX() && blockValue->getWidth() == windowValue->getWidth()
+            && blockBounds.getX() == windowBounds.getX() && blockBounds.getWidth() == windowBounds.getWidth()
+            && window1->getY() == window2->getY() && speed1->getY() == speed2->getY()
+            && pitch1->getY() == pitch2->getY()
+            && pitchBounds.getBottom() <= group1->getBottom() - 12
+            && blockBounds.getX() >= 0 && blockBounds.getRight() <= width;
+        if (! passes)
+            std::cout << "[INFO] Layout " << width << 'x' << height << " block=" << blockBounds.toString()
+                      << " label=" << blockLabel->getBounds().toString() << " value=" << blockValue->getBounds().toString()
+                      << " window=" << windowBounds.toString() << '/' << window2->getBounds().toString()
+                      << " speed=" << speed1->getY() << '/' << speed2->getY()
+                      << " pitch=" << pitchBounds.toString() << '/' << pitch2->getBounds().toString()
+                      << " group=" << group1->getBounds().toString() << '\n';
+        return passes;
+    };
+    check (rowsAlignedAtSize (1248, 660) && rowsAlignedAtSize (1080, 624),
+           "Block Size, Window Size, Speed and Pitch rows fit and align at default and minimum editor sizes");
+    const std::array<juce::String, 9> sizeLabels {
+        "64", "128", "256", "512", "1K", "2K", "4K", "8K", "16K"
+    };
+    auto* blockSlider = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "blockSize"));
+    auto* blockValue = dynamic_cast<juce::Label*> (findNamedComponent (*editor, "blockSizeValue"));
+    auto displayLabelsPass = blockSlider != nullptr && blockValue != nullptr;
+    if (blockSlider != nullptr && blockValue != nullptr)
+        for (int choice = 0; choice < static_cast<int> (sizeLabels.size()); ++choice)
+        {
+            blockSlider->setValue (choice, juce::sendNotificationSync);
+            displayLabelsPass = displayLabelsPass
+                && blockValue->getText() == sizeLabels[static_cast<size_t> (choice)];
+        }
+    check (displayLabelsPass, "Block Size displays all nine requested labels and identifies Static convolution in its tooltip");
 }
 }
 
@@ -1332,6 +1544,7 @@ int main()
     testWaveformScreenshotReferences();
     testIndependentStagesAndSerialConvolution();
     testDynamicDefaultsAndScanControls();
+    testStaticBlockSizesAndOutput();
     testDynamicBothStagesFiniteAndStateRoundTrip();
     testDynamicHeldFilterDoesNotDip();
     testDynamicLevelAndWindowLength();

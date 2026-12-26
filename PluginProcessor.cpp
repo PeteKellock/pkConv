@@ -15,7 +15,9 @@ constexpr std::int64_t maximumKernelFloatSamples = 12 * 1024 * 1024;
 constexpr double minimumKernelRate = 1000.0;
 constexpr double maximumKernelRate = 768000.0;
 constexpr double nearSilentEnergyThreshold = 1.0e-8;
-constexpr int convolutionHeadSize = 256;
+constexpr std::array<int, 9> staticBlockSizes { 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384 };
+constexpr int defaultStaticBlockChoice = 2;
+constexpr int dynamicConvolutionHeadSize = 256;
 constexpr double dynamicSnapshotIntervalSeconds = 0.020;
 constexpr double dynamicOutputCrossfadeSeconds = 0.010;
 constexpr double limiterLookAheadSeconds = 0.005;
@@ -23,6 +25,13 @@ constexpr float limiterSoftThreshold = 0.85f;
 constexpr double limiterReleaseSeconds = 0.05;
 constexpr double dynamicControlSettleSeconds = 0.04;
 constexpr double maximumDynamicGain = 4.0;
+
+int staticBlockSizeFromChoice (float choice) noexcept
+{
+    const auto index = juce::jlimit (0, static_cast<int> (staticBlockSizes.size()) - 1,
+                                     juce::roundToInt (choice));
+    return staticBlockSizes[static_cast<size_t> (index)];
+}
 
 juce::AudioBuffer<float> resampleKernel (const juce::AudioBuffer<float>& source,
                                          double sourceRate,
@@ -173,6 +182,8 @@ struct PkConvAudioProcessor::InstallPayload
     bool restorePath = false;
     bool retainPathOnClear = false;
     bool preservePath = false;
+    bool warmedFromHistory = false;
+    int staticBlockSize = 0;
     int dynamicStartSample = 0;
     int dynamicKernelFrames = 0;
 };
@@ -262,6 +273,7 @@ private:
     struct DynamicState
     {
         int mode = -1, movement = -1, window = -1, speedHundredths = 0, pitch = 0;
+        int staticBlockSize = -1;
         int lastStart = -1, lastPreparedWindow = -1, lastPreparedPitch = 0;
         int randomStart = 0, linearOrigin = 0;
         std::uint64_t modeStartClock = 0, lastSnapshotClock = 0, nextRandomClock = 0;
@@ -445,10 +457,11 @@ private:
             resampleKernel (original, source.displaySampleRate, hostRate));
     }
 
-    void makeStaticReplacement (int stage, const PkConvAudioProcessor::KernelSnapshot& source)
+    bool makeStaticReplacement (int stage, const PkConvAudioProcessor::KernelSnapshot& source,
+                                int blockSize)
     {
         if (source.samples.getNumSamples() == 0)
-            return;
+            return true;
         auto payload = std::make_unique<InstallPayload>();
         payload->stage = stage;
         payload->requestVersion = owner.kernelRequestVersions[static_cast<size_t> (stage)]
@@ -457,22 +470,35 @@ private:
         payload->filename = source.filename;
         payload->fullPath = source.fullPath;
         payload->preservePath = true;
+        payload->staticBlockSize = blockSize;
         payload->maxChannelEnergy = source.maxChannelEnergy;
         payload->samples = source.samples;
         payload->restoreAuditionHome = true;
         payload->preserveAuditionTransport = true;
         payload->auditionSamples = source.auditionAudio;
         const juce::dsp::ProcessSpec spec { source.sampleRate,
-            static_cast<juce::uint32> (owner.maximumBlockSize),
+            static_cast<juce::uint32> (blockSize),
             static_cast<juce::uint32> (owner.activeChannels) };
         payload->engine = std::make_unique<juce::dsp::Convolution> (
-            juce::dsp::Convolution::NonUniform { convolutionHeadSize }, owner.convolutionQueue);
+            juce::dsp::Convolution::Latency { blockSize }, owner.convolutionQueue);
         payload->engine->loadImpulseResponse (std::move (payload->samples), source.sampleRate,
             juce::dsp::Convolution::Stereo::yes, juce::dsp::Convolution::Trim::no,
             juce::dsp::Convolution::Normalise::no);
         payload->engine->prepare (spec);
         payload->engine->reset();
+        const auto historyFrames = juce::jmin (source.samples.getNumSamples(),
+            static_cast<int> (owner.inputHistory[static_cast<size_t> (stage)]->capacity));
+        if (! warmEngine (*payload->engine, stage, historyFrames, payload->historyEndSample))
+            return false;
+        payload->warmedFromHistory = true;
+        if (owner.kernelRequestVersions[static_cast<size_t> (stage)].load (std::memory_order_acquire)
+                != payload->requestVersion
+            || staticBlockSizeFromChoice (owner.parameters.getRawParameterValue ("blockSize")->load (
+                   std::memory_order_relaxed)) != blockSize
+            || juce::roundToInt (parameter (stage, "Mode")) != 0)
+            return false;
         publishDynamic (std::move (payload));
+        return true;
     }
 
     void updateDynamicRequests()
@@ -480,6 +506,29 @@ private:
         const std::lock_guard<std::mutex> preparationLock (owner.preparationMutex);
         const auto hostRate = owner.currentSampleRate;
         const auto currentClock = owner.processedSampleClock.load (std::memory_order_acquire);
+        const auto selectedBlockSize = staticBlockSizeFromChoice (
+            owner.parameters.getRawParameterValue ("blockSize")->load (std::memory_order_relaxed));
+        const auto routing = juce::roundToInt (
+            owner.parameters.getRawParameterValue ("routing")->load (std::memory_order_relaxed));
+        auto serialLatency = 0;
+        auto parallelLatency = 0;
+        {
+            const std::lock_guard<std::mutex> snapshotLock (owner.snapshotMutex);
+            for (int stage = 0; stage < 2; ++stage)
+            {
+                const auto hasStaticKernel = juce::roundToInt (parameter (stage, "Mode")) == 0
+                    && owner.snapshots[static_cast<size_t> (stage)].samples.getNumSamples() > 0;
+                if (hasStaticKernel)
+                {
+                    serialLatency += selectedBlockSize;
+                    parallelLatency = selectedBlockSize;
+                }
+            }
+        }
+        const auto convolutionLatency = routing == 0 ? serialLatency : parallelLatency;
+        owner.convolutionLatencySamples.store (convolutionLatency, std::memory_order_release);
+        if (owner.limiterLookAheadSamples > 0)
+            owner.setLatencySamples (owner.limiterLookAheadSamples + convolutionLatency);
         for (int stage = 0; stage < 2; ++stage)
         {
             if (owner.inputHistory[static_cast<size_t> (stage)] == nullptr)
@@ -518,15 +567,26 @@ private:
 
             if (mode == 0)
             {
-                if (state.mode == 1 && ! kernelChanged)
+                const auto needsStaticReplacement = (state.mode == 1
+                    || (state.mode == 0 && state.staticBlockSize != selectedBlockSize)
+                    || refresh)
+                    && ! kernelChanged;
+                if (needsStaticReplacement)
                 {
                     PkConvAudioProcessor::KernelSnapshot snapshot;
                     {
                         const std::lock_guard<std::mutex> lock (owner.snapshotMutex);
                         snapshot = owner.snapshots[static_cast<size_t> (stage)];
                     }
-                    makeStaticReplacement (stage, snapshot);
+                    if (! makeStaticReplacement (stage, snapshot, selectedBlockSize))
+                        state.staticBlockSize = -1;
+                    else
+                        state.staticBlockSize = selectedBlockSize;
                 }
+                else if (kernelChanged || state.mode < 0)
+                    state.staticBlockSize = state.mode < 0 ? selectedBlockSize
+                        : owner.preparedStaticBlockSizes[static_cast<size_t> (stage)].load (
+                            std::memory_order_acquire);
                 state.mode = mode;
                 state.movement = movement;
                 state.window = window;
@@ -630,7 +690,7 @@ private:
                 static_cast<juce::uint32> (owner.maximumBlockSize),
                 static_cast<juce::uint32> (owner.activeChannels) };
             payload->engine = std::make_unique<juce::dsp::Convolution> (
-                juce::dsp::Convolution::NonUniform { convolutionHeadSize }, owner.convolutionQueue);
+                juce::dsp::Convolution::NonUniform { dynamicConvolutionHeadSize }, owner.convolutionQueue);
             payload->engine->loadImpulseResponse (std::move (kernel), hostRate,
                 juce::dsp::Convolution::Stereo::yes, juce::dsp::Convolution::Trim::no,
                 juce::dsp::Convolution::Normalise::no);
@@ -851,14 +911,26 @@ private:
 
             if (! payload->clear)
             {
-                payload->engine = std::make_unique<juce::dsp::Convolution> (
-                    juce::dsp::Convolution::NonUniform { convolutionHeadSize }, owner.convolutionQueue);
+                const auto isStatic = juce::roundToInt (parameter (request.stage, "Mode")) == 0;
+                const auto engineBlockSize = isStatic
+                    ? staticBlockSizeFromChoice (owner.parameters.getRawParameterValue ("blockSize")->load (
+                        std::memory_order_relaxed)) : dynamicConvolutionHeadSize;
+                payload->dynamic = ! isStatic;
+                payload->staticBlockSize = isStatic ? engineBlockSize : 0;
+                owner.preparedStaticBlockSizes[static_cast<size_t> (request.stage)].store (
+                    payload->staticBlockSize, std::memory_order_release);
+                if (isStatic)
+                    payload->engine = std::make_unique<juce::dsp::Convolution> (
+                        juce::dsp::Convolution::Latency { engineBlockSize }, owner.convolutionQueue);
+                else
+                    payload->engine = std::make_unique<juce::dsp::Convolution> (
+                        juce::dsp::Convolution::NonUniform { engineBlockSize }, owner.convolutionQueue);
                 payload->engine->loadImpulseResponse (
                     std::move (payload->samples), hostRate,
                     juce::dsp::Convolution::Stereo::yes, juce::dsp::Convolution::Trim::no,
                     juce::dsp::Convolution::Normalise::no);
                 const juce::dsp::ProcessSpec spec { hostRate,
-                    static_cast<juce::uint32> (owner.maximumBlockSize),
+                    static_cast<juce::uint32> (isStatic ? engineBlockSize : owner.maximumBlockSize),
                     static_cast<juce::uint32> (owner.activeChannels) };
                 payload->engine->prepare (spec);
                 payload->engine->reset();
@@ -938,6 +1010,8 @@ PkConvAudioProcessor::PkConvAudioProcessor()
         retired.store (nullptr, std::memory_order_relaxed);
     for (auto& position : activeDynamicStarts)
         position.store (-1, std::memory_order_relaxed);
+    for (auto& blockSize : activeStaticBlockSizes)
+        blockSize.store (0, std::memory_order_relaxed);
     kernelWorker = std::make_unique<KernelWorker> (*this);
 }
 
@@ -967,6 +1041,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout PkConvAudioProcessor::create
         juce::NormalisableRange<float> { 0.0f, 1.0f, 0.001f }, 1.0f));
     layout.add (std::make_unique<juce::AudioParameterChoice> (
         juce::ParameterID { "routing", 1 }, "Routing", juce::StringArray { "Serial", "Parallel" }, 0));
+    layout.add (std::make_unique<juce::AudioParameterChoice> (
+        juce::ParameterID { "blockSize", 1 }, "Block Size",
+        juce::StringArray { "64", "128", "256", "512", "1K", "2K", "4K", "8K", "16K" },
+        defaultStaticBlockChoice));
     for (int stage = 0; stage < 2; ++stage)
     {
         const auto prefix = "conv" + juce::String (stage + 1);
@@ -1013,9 +1091,18 @@ void PkConvAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
         maximumBlockSize = juce::jmax (1, samplesPerBlock);
         activeChannels = juce::jlimit (1, 2, getTotalNumOutputChannels());
         dryBuffer.setSize (activeChannels, maximumBlockSize, false, true, true);
+        dryAlignedBuffer.setSize (activeChannels, maximumBlockSize, false, true, true);
         stageOldBuffer.setSize (activeChannels, maximumBlockSize, false, true, true);
         stageNewBuffer.setSize (activeChannels, maximumBlockSize, false, true, true);
         parallelStageOneBuffer.setSize (activeChannels, maximumBlockSize, false, true, true);
+        const auto latencyBufferSize = static_cast<size_t> (16384 + maximumBlockSize + 1);
+        dryLatencyDelay.assign (latencyBufferSize, { 0.0f, 0.0f });
+        dryLatencyDelayIndex = 0;
+        for (size_t stage = 0; stage < parallelLatencyDelays.size(); ++stage)
+        {
+            parallelLatencyDelays[stage].assign (latencyBufferSize, { 0.0f, 0.0f });
+            parallelLatencyDelayIndices[stage] = 0;
+        }
         routingMode = juce::jlimit (0, 1, juce::roundToInt (
             parameters.getRawParameterValue ("routing")->load (std::memory_order_relaxed)));
         routingTarget = routingMode;
@@ -1048,6 +1135,7 @@ void PkConvAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
         limiterGain = 1.0f;
         limiterReleaseCoefficient = static_cast<float> (
             std::exp (-1.0 / (currentSampleRate * limiterReleaseSeconds)));
+        convolutionLatencySamples.store (0, std::memory_order_release);
         setLatencySamples (limiterLookAheadSamples);
         dspLoadPercent.store (0.0f, std::memory_order_relaxed);
         smoothedDspLoadPercent = 0.0f;
@@ -1060,6 +1148,8 @@ void PkConvAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
             delete active;
             active = nullptr;
         }
+        for (auto& blockSize : activeStaticBlockSizes)
+            blockSize.store (0, std::memory_order_release);
         for (auto*& previous : previousEngines)
         {
             delete previous;
@@ -1132,7 +1222,8 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                     continue;
                 }
                 const auto historyNow = historyWriteClocks[index].load (std::memory_order_acquire);
-                auto caughtUp = ! payload->dynamic || (historyNow >= payload->historyEndSample
+                const auto needsHistorySync = payload->dynamic || payload->warmedFromHistory;
+                const auto caughtUp = ! needsHistorySync || (historyNow >= payload->historyEndSample
                     && historyNow - payload->historyEndSample <= static_cast<std::uint64_t> (maximumBlockSize));
                 if (! caughtUp)
                 {
@@ -1157,6 +1248,8 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                 }
                 activeDynamicStarts[index].store (payload->dynamic ? payload->dynamicStartSample : -1,
                                                   std::memory_order_release);
+                activeStaticBlockSizes[index].store (payload->dynamic ? 0 : payload->staticBlockSize,
+                                                     std::memory_order_release);
                 activeDynamicLengths[index].store (payload->dynamic ? payload->dynamicKernelFrames : 0,
                                                    std::memory_order_release);
                 transitionActive[index] = true;
@@ -1178,7 +1271,9 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         return;
     }
 
-    if (parameters.getRawParameterValue ("pluginOn")->load (std::memory_order_relaxed) < 0.5f)
+    const auto pluginEnabled = parameters.getRawParameterValue ("pluginOn")->load (
+        std::memory_order_relaxed) >= 0.5f;
+    if (! pluginEnabled && convolutionLatencySamples.load (std::memory_order_acquire) == 0)
     {
         updateDspLoad (start, samples);
         return;
@@ -1218,6 +1313,30 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         const auto chunkSize = juce::jmin (dryBuffer.getNumSamples(), samples - offset);
         for (int channel = 0; channel < channels; ++channel)
             dryBuffer.copyFrom (channel, 0, buffer, channel, offset, chunkSize);
+
+        const auto dryDelay = juce::jlimit (0, static_cast<int> (dryLatencyDelay.size()) - 1,
+            convolutionLatencySamples.load (std::memory_order_acquire));
+        for (int sample = 0; sample < chunkSize; ++sample)
+        {
+            const auto writeIndex = dryLatencyDelayIndex;
+            auto& delayedFrame = dryLatencyDelay[writeIndex];
+            delayedFrame[0] = dryBuffer.getSample (0, sample);
+            delayedFrame[1] = channels > 1 ? dryBuffer.getSample (1, sample) : delayedFrame[0];
+            const auto readIndex = (writeIndex + dryLatencyDelay.size()
+                - static_cast<size_t> (dryDelay)) % dryLatencyDelay.size();
+            dryAlignedBuffer.setSample (0, sample, dryLatencyDelay[readIndex][0]);
+            if (channels > 1)
+                dryAlignedBuffer.setSample (1, sample, dryLatencyDelay[readIndex][1]);
+            dryLatencyDelayIndex = (writeIndex + 1) % dryLatencyDelay.size();
+        }
+
+        if (! pluginEnabled)
+        {
+            for (int channel = 0; channel < channels; ++channel)
+                buffer.copyFrom (channel, offset, dryAlignedBuffer, channel, 0, chunkSize);
+            processLimiter (buffer, offset, chunkSize);
+            continue;
+        }
 
         const auto routeRequested = juce::jlimit (0, 1, juce::roundToInt (
             parameters.getRawParameterValue ("routing")->load (std::memory_order_relaxed)));
@@ -1313,11 +1432,40 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         }
         else
         {
+            const auto isActiveStatic = [this] (int stage)
+            {
+                const auto* payload = activeEngines[static_cast<size_t> (stage)];
+                return payload != nullptr && payload->engine != nullptr && ! payload->dynamic;
+            };
+            const auto selectedParallelDelay = isActiveStatic (0) || isActiveStatic (1)
+                ? staticBlockSizeFromChoice (parameters.getRawParameterValue ("blockSize")->load (
+                    std::memory_order_relaxed)) : 0;
             for (int stage = 0; stage < 2; ++stage)
             {
                 for (int channel = 0; channel < channels; ++channel)
                     buffer.copyFrom (channel, offset, dryBuffer, channel, 0, chunkSize);
                 processStage (stage);
+                const auto otherStage = 1 - stage;
+                const auto* current = activeEngines[static_cast<size_t> (stage)];
+                if (selectedParallelDelay > 0 && current != nullptr && current->dynamic
+                    && isActiveStatic (otherStage))
+                {
+                    auto& delay = parallelLatencyDelays[static_cast<size_t> (stage)];
+                    auto& delayIndex = parallelLatencyDelayIndices[static_cast<size_t> (stage)];
+                    for (int sample = 0; sample < chunkSize; ++sample)
+                    {
+                        const auto writeIndex = delayIndex;
+                        delay[writeIndex][0] = buffer.getSample (0, offset + sample);
+                        delay[writeIndex][1] = channels > 1
+                            ? buffer.getSample (1, offset + sample) : delay[writeIndex][0];
+                        const auto readIndex = (writeIndex + delay.size()
+                            - static_cast<size_t> (selectedParallelDelay)) % delay.size();
+                        buffer.setSample (0, offset + sample, delay[readIndex][0]);
+                        if (channels > 1)
+                            buffer.setSample (1, offset + sample, delay[readIndex][1]);
+                        delayIndex = (writeIndex + 1) % delay.size();
+                    }
+                }
                 if (stage == 0)
                     for (int channel = 0; channel < channels; ++channel)
                         parallelStageOneBuffer.copyFrom (channel, 0, buffer, channel, offset, chunkSize);
@@ -1368,7 +1516,7 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             }
             for (int channel = 0; channel < channels; ++channel)
             {
-                const auto dry = dryBuffer.getSample (channel, sample);
+                const auto dry = dryAlignedBuffer.getSample (channel, sample);
                 const auto processed = dry + routeGain
                     * (buffer.getSample (channel, offset + sample) - dry);
                 buffer.setSample (channel, offset + sample, (1.0f - wet) * dry + wet * processed);
@@ -1737,40 +1885,41 @@ void PkConvAudioProcessor::setStateInformation (const void* data, int sizeInByte
         for (auto& path : restoredPaths)
             path = input.readString();
 
-    const std::array<std::pair<juce::String, float>, 11> dynamicDefaults {{
+    const std::array<std::pair<juce::String, float>, 12> parameterDefaults {{
         { "conv1Mode", 0.0f }, { "conv1Movement", 0.0f }, { "conv1Window", 100.0f },
         { "conv1Speed", 1.0f }, { "conv1Pitch", 0.0f },
         { "conv2Mode", 0.0f }, { "conv2Movement", 0.0f }, { "conv2Window", 100.0f },
-        { "conv2Speed", 1.0f }, { "conv2Pitch", 0.0f }, { "routing", 0.0f }
+        { "conv2Speed", 1.0f }, { "conv2Pitch", 0.0f }, { "routing", 0.0f },
+        { "blockSize", static_cast<float> (defaultStaticBlockChoice) }
     }};
-    std::array<bool, 11> hasDynamicParameter {};
-    std::array<float, 11> restoredDynamicValues {};
-    for (size_t index = 0; index < dynamicDefaults.size(); ++index)
-        restoredDynamicValues[index] = dynamicDefaults[index].second;
+    std::array<bool, 12> hasParameter {};
+    std::array<float, 12> restoredParameterValues {};
+    for (size_t index = 0; index < parameterDefaults.size(); ++index)
+        restoredParameterValues[index] = parameterDefaults[index].second;
     for (int child = 0; child < state.getNumChildren(); ++child)
-        for (size_t index = 0; index < dynamicDefaults.size(); ++index)
-            if (state.getChild (child).getProperty ("id").toString() == dynamicDefaults[index].first)
+        for (size_t index = 0; index < parameterDefaults.size(); ++index)
+            if (state.getChild (child).getProperty ("id").toString() == parameterDefaults[index].first)
             {
-                hasDynamicParameter[index] = true;
-                restoredDynamicValues[index] = static_cast<float> (
-                    state.getChild (child).getProperty ("value", dynamicDefaults[index].second));
+                hasParameter[index] = true;
+                restoredParameterValues[index] = static_cast<float> (
+                    state.getChild (child).getProperty ("value", parameterDefaults[index].second));
             }
 
-    for (size_t index = 0; index < dynamicDefaults.size(); ++index)
-        if (! hasDynamicParameter[index])
+    for (size_t index = 0; index < parameterDefaults.size(); ++index)
+        if (! hasParameter[index])
         {
             juce::ValueTree parameterState { "PARAM" };
-            parameterState.setProperty ("id", dynamicDefaults[index].first, nullptr);
-            parameterState.setProperty ("value", dynamicDefaults[index].second, nullptr);
+            parameterState.setProperty ("id", parameterDefaults[index].first, nullptr);
+            parameterState.setProperty ("value", parameterDefaults[index].second, nullptr);
             state.addChild (parameterState, -1, nullptr);
         }
     parameters.replaceState (state);
-    for (size_t index = 0; index < dynamicDefaults.size(); ++index)
-        if (auto* parameter = parameters.getParameter (dynamicDefaults[index].first))
+    for (size_t index = 0; index < parameterDefaults.size(); ++index)
+        if (auto* parameter = parameters.getParameter (parameterDefaults[index].first))
         {
-            parameter->setValueNotifyingHost (parameter->convertTo0to1 (restoredDynamicValues[index]));
-            if (auto* rawValue = parameters.getRawParameterValue (dynamicDefaults[index].first))
-                rawValue->store (restoredDynamicValues[index], std::memory_order_relaxed);
+            parameter->setValueNotifyingHost (parameter->convertTo0to1 (restoredParameterValues[index]));
+            if (auto* rawValue = parameters.getRawParameterValue (parameterDefaults[index].first))
+                rawValue->store (restoredParameterValues[index], std::memory_order_relaxed);
         }
     {
         const std::lock_guard<std::mutex> lock (snapshotMutex);

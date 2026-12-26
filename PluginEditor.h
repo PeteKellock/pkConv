@@ -84,6 +84,7 @@ private:
     void updateDynamicControls (int stage);
     void updateRoutingControls();
     void updateDynamicValueDisplay (int stage, int control);
+    void updateBlockSizeValueDisplay();
     static juce::ApplicationProperties& getApplicationProperties();
     static juce::File getRememberedKernelFolder();
     static void rememberKernelFolder (const juce::File& folder);
@@ -95,13 +96,17 @@ private:
     juce::Label buildTimestampLabel;
     juce::ToggleButton pluginOnToggle { "Plugin On" };
     juce::Slider wetDrySlider;
+    juce::Slider blockSizeSlider;
     juce::Label wetDryLabel;
     juce::Label wetDryValue;
+    juce::Label blockSizeLabel;
+    juce::Label blockSizeValue;
     juce::Label dspLoadLabel;
     std::array<juce::TextButton, 2> routingButtons { juce::TextButton { "Serial" },
                                                      juce::TextButton { "Parallel" } };
     juce::AudioProcessorValueTreeState::ButtonAttachment pluginOnAttachment;
     juce::AudioProcessorValueTreeState::SliderAttachment wetDryAttachment;
+    juce::AudioProcessorValueTreeState::SliderAttachment blockSizeAttachment;
     std::array<juce::GroupComponent, 2> stageGroups;
     std::array<juce::TextButton, 2> loadButtons { juce::TextButton { "Load Kernel" },
                                                   juce::TextButton { "Load Kernel" } };

@@ -77,6 +77,12 @@ public:
     float getDspLoad() const noexcept { return dspLoadPercent.load (std::memory_order_relaxed); }
     int getDynamicScanPosition (int stage) const noexcept;
     int getDynamicKernelLength (int stage) const noexcept;
+    int getPreparedStaticBlockSize (int stage) const noexcept
+    {
+        if (stage < 0 || stage >= 2)
+            return 0;
+        return activeStaticBlockSizes[static_cast<size_t> (stage)].load (std::memory_order_acquire);
+    }
     juce::AudioProcessorValueTreeState parameters;
 
 private:
@@ -128,6 +134,11 @@ private:
     std::array<std::atomic<bool>, 2> resetDynamicStateRequested {};
     std::array<std::atomic<int>, 2> activeDynamicStarts {};
     std::array<std::atomic<int>, 2> activeDynamicLengths {};
+    std::array<std::atomic<int>, 2> activeStaticBlockSizes {};
+    std::array<std::atomic<int>, 2> preparedStaticBlockSizes {};
+    std::array<std::vector<std::array<float, 2>>, 2> parallelLatencyDelays;
+    std::array<std::size_t, 2> parallelLatencyDelayIndices {};
+    std::atomic<int> convolutionLatencySamples { 0 };
     std::array<std::atomic<double>, 2> auditionHome {};
     std::array<std::atomic<double>, 2> auditionHead {};
     std::array<std::atomic<bool>, 2> auditionRequested {};
@@ -147,6 +158,9 @@ private:
     std::atomic<int> outstandingRequests { 0 };
 
     juce::AudioBuffer<float> dryBuffer;
+    juce::AudioBuffer<float> dryAlignedBuffer;
+    std::vector<std::array<float, 2>> dryLatencyDelay;
+    std::size_t dryLatencyDelayIndex = 0;
     juce::AudioBuffer<float> stageOldBuffer;
     juce::AudioBuffer<float> stageNewBuffer;
     juce::AudioBuffer<float> parallelStageOneBuffer;
