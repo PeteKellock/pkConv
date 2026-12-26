@@ -400,16 +400,19 @@ void KernelWaveform::paint (juce::Graphics& g)
             const auto pathFont = uiFont (28.0f);
             auto messageArea = area.reduced (ui (10), ui (6));
             const auto headingHeight = juce::roundToInt (headingFont.getHeight());
-            g.setFont (headingFont);
-            g.drawText ("Missing Kernel", messageArea.removeFromTop (headingHeight),
-                        juce::Justification::centred);
+            auto pathLayoutArea = messageArea;
+            pathLayoutArea.removeFromTop (headingHeight);
 
             const auto path = loadError.fromFirstOccurrenceOf (": ", false, false);
             const auto pathLines = wrapTextAtWidth (path, pathFont,
-                                                     static_cast<float> (messageArea.getWidth()));
+                                                     static_cast<float> (pathLayoutArea.getWidth()));
             const auto lineHeight = juce::roundToInt (pathFont.getHeight());
             const auto textHeight = lineHeight * static_cast<int> (pathLines.size());
-            auto pathArea = messageArea.withSizeKeepingCentre (messageArea.getWidth(), textHeight);
+            auto pathArea = pathLayoutArea.withSizeKeepingCentre (pathLayoutArea.getWidth(), textHeight);
+            auto headingArea = messageArea.withY (pathArea.getY() - headingHeight)
+                                           .withHeight (headingHeight);
+            g.setFont (headingFont);
+            g.drawText ("Missing Kernel", headingArea, juce::Justification::centred);
             g.setFont (pathFont);
             for (const auto& line : pathLines)
             {
