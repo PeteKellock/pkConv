@@ -60,6 +60,29 @@ juce::String fitFilename (const juce::String& filename, const juce::Font& font, 
     return shortened.isEmpty() ? juce::String() : shortened + ellipsis;
 }
 
+std::vector<juce::String> wrapTextAtWidth (const juce::String& text,
+                                           const juce::Font& font, float width)
+{
+    std::vector<juce::String> lines;
+    juce::String line;
+    for (int i = 0; i < text.length(); ++i)
+    {
+        const auto next = line + text[i];
+        if (line.isNotEmpty() && juce::GlyphArrangement::getStringWidth (font, next) > width)
+        {
+            lines.push_back (line);
+            line = text.substring (i, i + 1);
+        }
+        else
+        {
+            line = next;
+        }
+    }
+    if (line.isNotEmpty())
+        lines.push_back (line);
+    return lines;
+}
+
 std::int64_t chooseTimeTickInterval (double durationUnits, int plotWidth,
                                      const juce::Font& font, const juce::String& unitSuffix)
 {
@@ -366,12 +389,39 @@ void KernelWaveform::paint (juce::Graphics& g)
     if (data.channelCount == 0 || data.durationSeconds <= 0.0)
     {
         g.setColour (secondaryTextColour);
-        g.setFont (uiFont (loadError.isEmpty() ? 16.0f : 14.0f));
         if (loadError.isEmpty())
+        {
+            g.setFont (uiFont (16.0f));
             g.drawText ("No kernel loaded", area, juce::Justification::centred);
+        }
+        else if (loadError.startsWithIgnoreCase ("Missing kernel: "))
+        {
+            const auto headingFont = uiFont (28.0f, true);
+            const auto pathFont = uiFont (28.0f);
+            auto messageArea = area.reduced (ui (10), ui (6));
+            const auto headingHeight = juce::roundToInt (headingFont.getHeight());
+            g.setFont (headingFont);
+            g.drawText ("Missing Kernel", messageArea.removeFromTop (headingHeight),
+                        juce::Justification::centred);
+
+            const auto path = loadError.fromFirstOccurrenceOf (": ", false, false);
+            const auto pathLines = wrapTextAtWidth (path, pathFont,
+                                                     static_cast<float> (messageArea.getWidth()));
+            const auto lineHeight = juce::roundToInt (pathFont.getHeight());
+            const auto textHeight = lineHeight * static_cast<int> (pathLines.size());
+            auto pathArea = messageArea.withSizeKeepingCentre (messageArea.getWidth(), textHeight);
+            g.setFont (pathFont);
+            for (const auto& line : pathLines)
+            {
+                g.drawText (line, pathArea.removeFromTop (lineHeight), juce::Justification::centred);
+            }
+        }
         else
+        {
+            g.setFont (uiFont (14.0f));
             g.drawFittedText (loadError, area.reduced (ui (10), ui (6)),
                               juce::Justification::centred, 8, 0.85f);
+        }
         return;
     }
 
