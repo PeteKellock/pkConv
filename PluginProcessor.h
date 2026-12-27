@@ -138,7 +138,6 @@ private:
     std::array<std::atomic<int>, 2> preparedStaticBlockSizes {};
     std::array<std::vector<std::array<float, 2>>, 2> parallelLatencyDelays;
     std::array<std::size_t, 2> parallelLatencyDelayIndices {};
-    std::atomic<int> convolutionLatencySamples { 0 };
     std::array<std::atomic<double>, 2> auditionHome {};
     std::array<std::atomic<double>, 2> auditionHead {};
     std::array<std::atomic<bool>, 2> auditionRequested {};

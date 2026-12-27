@@ -749,6 +749,122 @@ void testStaticBlockSizesAndOutput()
            "Non-default Block Size selection is saved and restored");
 }
 
+void testDirectStaticBlockSizeSwitchDuringPlayback()
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int longKernelFrames = 120000;
+    const auto kernelFile = writeAudioFile ("block-size-switch-long.wav", false,
+                                             makeNoiseKernel (1, longKernelFrames), sampleRate);
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (sampleRate, 512);
+    setRawParameter (processor, "blockSize", 8.0f);
+    setRawParameter (processor, "wetDry", 1.0f);
+    processor.loadKernelFile (0, kernelFile);
+    runUntil (processor, [&]
+    {
+        return processor.getKernelDisplayData (0).filename == kernelFile.getFileName()
+            && processor.getPreparedStaticBlockSize (0) == 16384
+            && processor.getLatencySamples() == 16384 + 240;
+    }, 20000);
+
+    auto inputFrame = 0;
+    auto allFinite = true;
+    auto outputWasAudible = false;
+    const auto switchDuringPlayback = [&] (int oldSize, int choice, int newSize)
+    {
+        setRawParameter (processor, "blockSize", static_cast<float> (choice));
+        auto observedOldEngine = false;
+        auto reachedNewEngine = false;
+        const auto deadline = juce::Time::getMillisecondCounter() + 20000;
+        juce::MidiBuffer midi;
+        while (juce::Time::getMillisecondCounter() < deadline)
+        {
+            observedOldEngine = observedOldEngine || processor.getPreparedStaticBlockSize (0) == oldSize;
+            juce::AudioBuffer<float> block (2, 512);
+            for (int sample = 0; sample < block.getNumSamples(); ++sample, ++inputFrame)
+            {
+                const auto value = static_cast<float> (0.025 * std::sin (juce::MathConstants<double>::twoPi
+                    * 220.0 * static_cast<double> (inputFrame) / sampleRate));
+                block.setSample (0, sample, value);
+                block.setSample (1, sample, value);
+            }
+            processor.processBlock (block, midi);
+            for (int sample = 0; sample < block.getNumSamples(); ++sample)
+            {
+                const auto output = block.getSample (0, sample);
+                allFinite = allFinite && std::isfinite (output);
+                outputWasAudible = outputWasAudible || std::abs (output) > 1.0e-6f;
+            }
+            reachedNewEngine = processor.getPreparedStaticBlockSize (0) == newSize
+                && processor.getLatencySamples() == newSize + 240;
+            if (reachedNewEngine)
+                break;
+            juce::Thread::sleep (1);
+        }
+        return observedOldEngine && reachedNewEngine;
+    };
+
+    const auto switchedDown = switchDuringPlayback (16384, 0, 64);
+    setRawParameter (processor, "blockSize", 8.0f);
+    juce::MidiBuffer midi;
+    juce::AudioBuffer<float> supersedingBlock (2, 512);
+    for (int sample = 0; sample < supersedingBlock.getNumSamples(); ++sample, ++inputFrame)
+    {
+        const auto value = static_cast<float> (0.025 * std::sin (juce::MathConstants<double>::twoPi
+            * 220.0 * static_cast<double> (inputFrame) / sampleRate));
+        supersedingBlock.setSample (0, sample, value);
+        supersedingBlock.setSample (1, sample, value);
+    }
+    processor.processBlock (supersedingBlock, midi);
+    for (int blockIndex = 0; blockIndex < 8; ++blockIndex)
+    {
+        juce::AudioBuffer<float> block (2, 512);
+        for (int sample = 0; sample < block.getNumSamples(); ++sample, ++inputFrame)
+        {
+            const auto value = static_cast<float> (0.025 * std::sin (juce::MathConstants<double>::twoPi
+                * 220.0 * static_cast<double> (inputFrame) / sampleRate));
+            block.setSample (0, sample, value);
+            block.setSample (1, sample, value);
+        }
+        processor.processBlock (block, midi);
+        juce::Thread::sleep (1);
+    }
+    setRawParameter (processor, "blockSize", 1.0f);
+    auto stale16KWasInstalled = false;
+    auto reachedLatestSize = false;
+    const auto latestDeadline = juce::Time::getMillisecondCounter() + 20000;
+    while (juce::Time::getMillisecondCounter() < latestDeadline)
+    {
+        juce::AudioBuffer<float> block (2, 512);
+        for (int sample = 0; sample < block.getNumSamples(); ++sample, ++inputFrame)
+        {
+            const auto value = static_cast<float> (0.025 * std::sin (juce::MathConstants<double>::twoPi
+                * 220.0 * static_cast<double> (inputFrame) / sampleRate));
+            block.setSample (0, sample, value);
+            block.setSample (1, sample, value);
+        }
+        processor.processBlock (block, midi);
+        for (int sample = 0; sample < block.getNumSamples(); ++sample)
+        {
+            const auto output = block.getSample (0, sample);
+            allFinite = allFinite && std::isfinite (output);
+            outputWasAudible = outputWasAudible || std::abs (output) > 1.0e-6f;
+        }
+        const auto activeSize = processor.getPreparedStaticBlockSize (0);
+        stale16KWasInstalled = stale16KWasInstalled || activeSize == 16384;
+        reachedLatestSize = activeSize == 128 && processor.getLatencySamples() == 128 + 240;
+        if (reachedLatestSize)
+            break;
+        juce::Thread::sleep (1);
+    }
+    const auto returnedTo64 = switchDuringPlayback (128, 0, 64);
+    const auto switchedUp = switchDuringPlayback (64, 8, 16384);
+    const auto pluginStayedOn = processor.parameters.getRawParameterValue ("pluginOn")->load() > 0.5f;
+    check (switchedDown && reachedLatestSize && ! stale16KWasInstalled && returnedTo64 && switchedUp
+           && pluginStayedOn && allFinite && outputWasAudible,
+           "Static Block Size switches both directions during continuous playback and discards a superseded size");
+}
+
 void testDynamicBothStagesFiniteAndStateRoundTrip()
 {
     PkConvAudioProcessor processor;
@@ -1545,6 +1661,7 @@ int main()
     testIndependentStagesAndSerialConvolution();
     testDynamicDefaultsAndScanControls();
     testStaticBlockSizesAndOutput();
+    testDirectStaticBlockSizeSwitchDuringPlayback();
     testDynamicBothStagesFiniteAndStateRoundTrip();
     testDynamicHeldFilterDoesNotDip();
     testDynamicLevelAndWindowLength();
