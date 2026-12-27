@@ -569,12 +569,33 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
     wetDryValue.setJustificationType (juce::Justification::centredRight);
     configureLabel (dspLoadLabel, "DSP Load: 0.0%", 20.0f);
     dspLoadLabel.setName ("dspLoadLabel");
-    const std::array<juce::Component*, 7> headerComponents {
+    configureLabel (configurationLabel, "Configuration", 20.0f);
+    configurationLabel.setName ("configurationLabel");
+    configurationLabel.setJustificationType (juce::Justification::centredRight);
+    configureLabel (blockProcessingLabel, "Block Processing", 20.0f);
+    blockProcessingLabel.setName ("blockProcessingLabel");
+    blockProcessingLabel.setJustificationType (juce::Justification::centredRight);
+    const std::array<juce::Component*, 9> headerComponents {
         &titleLabel, &descriptionLabel, &buildTimestampLabel, &pluginOnToggle,
-        &wetDryLabel, &wetDryValue, &dspLoadLabel
+        &wetDryLabel, &wetDryValue, &dspLoadLabel, &configurationLabel, &blockProcessingLabel
     };
     for (auto* component : headerComponents)
         addAndMakeVisible (*component);
+    for (int option = 0; option < 2; ++option)
+    {
+        auto& button = staticProcessingButtons[static_cast<size_t> (option)];
+        button.setName (option == 0 ? "staticProcessingUniform" : "staticProcessingNonUniform");
+        button.setClickingTogglesState (true);
+        button.setRadioGroupId (6);
+        button.onClick = [this, option]
+        {
+            if (auto* parameter = audioProcessor.parameters.getParameter ("staticProcessing"))
+                parameter->setValueNotifyingHost (parameter->convertTo0to1 (static_cast<float> (option)));
+            updateStaticProcessingControls();
+        };
+        addAndMakeVisible (button);
+    }
+    updateStaticProcessingControls();
     const auto* routing = audioProcessor.parameters.getRawParameterValue ("routing");
     for (int option = 0; option < 2; ++option)
     {
@@ -625,6 +646,7 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
     blockSizeSlider.onValueChange = [this] { updateBlockSizeValueDisplay(); };
     addAndMakeVisible (blockSizeSlider);
     updateBlockSizeValueDisplay();
+    updateBlockSizeEnabledState();
 
     for (int stage = 0; stage < 2; ++stage)
     {
@@ -812,7 +834,7 @@ void PkConvAudioProcessorEditor::resized()
     wetDrySlider.setBounds (global.reduced (ui (4), ui (4)));
 
     bounds.removeFromTop (ui (3));
-    dspLoadLabel.setBounds (bounds.removeFromTop (ui (22)));
+    auto dspRow = bounds.removeFromTop (ui (22));
     bounds.removeFromTop (ui (8));
 
     const auto gap = ui (16);
@@ -916,15 +938,41 @@ void PkConvAudioProcessorEditor::resized()
                 controls.removeFromTop (sliderGap);
         }
     }
+
     const auto routeButtonWidth = juce::jmax (ui (1), convolutionTypeButtons[0][0].getWidth());
-    const auto routeCentre = stageGroups[0].getRight() + (stageGroups[1].getX() - stageGroups[0].getRight()) / 2;
-    const auto routeWidth = routeButtonWidth * 2;
-    const auto routeButtonHeight = convolutionTypeButtons[0][0].getHeight();
-    const auto routeY = dspLoadLabel.getBounds().getCentreY() - routeButtonHeight / 2;
+    const auto routeButtonHeight = juce::jmax (ui (1), convolutionTypeButtons[0][0].getHeight());
+    const auto controlY = dspRow.getCentreY() - 4 - routeButtonHeight / 2;
+    const auto dspTextWidth = juce::roundToInt (juce::GlyphArrangement::getStringWidth (
+        dspLoadLabel.getFont(), "DSP Load: 100.0%"));
+    const auto dspWidth = juce::jmax (ui (150), dspTextWidth + ui (8));
+    const auto configurationWidth = juce::roundToInt (juce::GlyphArrangement::getStringWidth (
+        configurationLabel.getFont(), configurationLabel.getText()));
+    const auto blockProcessingWidth = juce::roundToInt (juce::GlyphArrangement::getStringWidth (
+        blockProcessingLabel.getFont(), blockProcessingLabel.getText()));
+    const auto buttonTextPadding = ui (18);
+    const auto nonUniformWidth = juce::roundToInt (juce::GlyphArrangement::getStringWidth (
+        uiFont (19.0f), staticProcessingButtons[1].getButtonText()));
+    const auto staticButtonWidth = juce::jmax (routeButtonWidth, nonUniformWidth + buttonTextPadding);
+    const auto staticButtonsWidth = staticButtonWidth * 2;
+    constexpr int labelButtonGap = 6;
+    constexpr int desiredGroupGap = 32;
+    const auto fixedWidth = dspWidth + configurationWidth + labelButtonGap + routeButtonWidth * 2
+        + blockProcessingWidth + labelButtonGap + staticButtonsWidth;
+    const auto groupGap = juce::jmax (0, juce::jmin (desiredGroupGap,
+        (dspRow.getWidth() - fixedWidth) / 2));
+    dspLoadLabel.setBounds (dspRow.getX(), controlY, dspWidth, routeButtonHeight);
+    configurationLabel.setBounds (dspLoadLabel.getRight() + groupGap, controlY,
+                                  configurationWidth, routeButtonHeight);
+    const auto routingX = configurationLabel.getRight() + labelButtonGap;
     for (int option = 0; option < 2; ++option)
         routingButtons[static_cast<size_t> (option)].setBounds (
-            routeCentre - routeWidth / 2 + option * routeButtonWidth, routeY,
-            routeButtonWidth, routeButtonHeight);
+            routingX + option * routeButtonWidth, controlY, routeButtonWidth, routeButtonHeight);
+    blockProcessingLabel.setBounds (routingButtons[1].getRight() + groupGap, controlY,
+                                    blockProcessingWidth, routeButtonHeight);
+    for (int option = 0; option < 2; ++option)
+        staticProcessingButtons[static_cast<size_t> (option)].setBounds (
+            blockProcessingLabel.getRight() + labelButtonGap + option * staticButtonWidth,
+            controlY, staticButtonWidth, routeButtonHeight);
 }
 
 juce::ApplicationProperties& PkConvAudioProcessorEditor::getApplicationProperties()
@@ -1033,6 +1081,33 @@ void PkConvAudioProcessorEditor::updateRoutingControls()
             option == selected, juce::dontSendNotification);
 }
 
+void PkConvAudioProcessorEditor::updateStaticProcessingControls()
+{
+    const auto* value = audioProcessor.parameters.getRawParameterValue ("staticProcessing");
+    const auto selected = value != nullptr ? juce::jlimit (0, 1, juce::roundToInt (value->load())) : 0;
+    for (int option = 0; option < 2; ++option)
+        staticProcessingButtons[static_cast<size_t> (option)].setToggleState (
+            option == selected, juce::dontSendNotification);
+    updateBlockSizeEnabledState();
+}
+
+void PkConvAudioProcessorEditor::updateBlockSizeEnabledState()
+{
+    const auto* value = audioProcessor.parameters.getRawParameterValue ("staticProcessing");
+    const auto isUniform = value == nullptr || juce::roundToInt (value->load()) == 0;
+    const auto alpha = isUniform ? 1.0f : 0.48f;
+    blockSizeSlider.setEnabled (isUniform);
+    blockSizeSlider.setColour (juce::Slider::trackColourId, accentColour.withMultipliedAlpha (alpha));
+    blockSizeSlider.setColour (juce::Slider::backgroundColourId,
+                               inactiveTrackColour.withMultipliedAlpha (alpha));
+    blockSizeSlider.setColour (juce::Slider::thumbColourId,
+                               juce::Colour (0xffe1e4e8).withMultipliedAlpha (alpha));
+    blockSizeLabel.setColour (juce::Label::textColourId,
+                              primaryTextColour.withMultipliedAlpha (alpha));
+    blockSizeValue.setColour (juce::Label::textColourId,
+                              primaryTextColour.withMultipliedAlpha (alpha));
+}
+
 void PkConvAudioProcessorEditor::updateDynamicValueDisplay (int stage, int control)
 {
     const auto index = static_cast<size_t> (stage);
@@ -1105,6 +1180,7 @@ void PkConvAudioProcessorEditor::timerCallback()
     dspLoadLabel.setText ("DSP Load: " + juce::String (audioProcessor.getDspLoad(), 1) + "%",
                           juce::dontSendNotification);
     updateRoutingControls();
+    updateStaticProcessingControls();
     updateStageDisplay (0);
     updateStageDisplay (1);
     const auto error = audioProcessor.getLastLoadError();

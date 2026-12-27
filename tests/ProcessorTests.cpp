@@ -467,6 +467,9 @@ void testDynamicDefaultsAndScanControls()
     const auto* defaultBlockSize = processor.parameters.getRawParameterValue ("blockSize");
     check (defaultBlockSize != nullptr && juce::roundToInt (defaultBlockSize->load()) == 2,
            "Block Size defaults to 256 samples");
+    const auto* defaultStaticProcessing = processor.parameters.getRawParameterValue ("staticProcessing");
+    check (defaultStaticProcessing != nullptr && juce::roundToInt (defaultStaticProcessing->load()) == 0,
+           "Static processing defaults to Uniform");
 
     juce::MemoryBlock completeState;
     processor.getStateInformation (completeState);
@@ -508,8 +511,11 @@ void testDynamicDefaultsAndScanControls()
            && restoredLegacy.getKernelDisplayData (1).channelCount == 0,
            "legacy embedded kernels are ignored while other legacy settings restore");
     const auto* legacyBlockSize = restoredLegacy.parameters.getRawParameterValue ("blockSize");
+    const auto* legacyStaticProcessing = restoredLegacy.parameters.getRawParameterValue ("staticProcessing");
     check (legacyBlockSize != nullptr && juce::roundToInt (legacyBlockSize->load()) == 2,
            "Saved states without Block Size restore the 256-sample default");
+    check (legacyStaticProcessing != nullptr && juce::roundToInt (legacyStaticProcessing->load()) == 0,
+           "Saved states without a Static processing mode restore Uniform");
 
     setRawParameter (processor, "conv1Speed", 0.0f);
     setRawParameter (processor, "conv2Speed", -2.25f);
@@ -740,13 +746,178 @@ void testStaticBlockSizesAndOutput()
 
     PkConvAudioProcessor saved;
     setRawParameter (saved, "blockSize", 8.0f);
+    setRawParameter (saved, "staticProcessing", 1.0f);
     juce::MemoryBlock state;
     saved.getStateInformation (state);
     PkConvAudioProcessor restored;
     restored.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
     const auto* restoredBlockSize = restored.parameters.getRawParameterValue ("blockSize");
-    check (restoredBlockSize != nullptr && juce::roundToInt (restoredBlockSize->load()) == 8,
-           "Non-default Block Size selection is saved and restored");
+    const auto* restoredStaticProcessing = restored.parameters.getRawParameterValue ("staticProcessing");
+    check (restoredBlockSize != nullptr && juce::roundToInt (restoredBlockSize->load()) == 8
+           && restoredStaticProcessing != nullptr && juce::roundToInt (restoredStaticProcessing->load()) == 1,
+           "Non-default Block Size and Static processing mode are saved and restored");
+}
+
+void testNonUniformStaticSectionsAndTiming()
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int kernelFrames = 52000;
+    constexpr int nonUniformLatency = 304;
+    juce::AudioBuffer<float> kernel (2, kernelFrames);
+    kernel.clear();
+    const std::array<int, 14> boundaries {
+        0, 511, 512, 513, 2047, 2048, 2049, 8191, 8192, 8193, 32767, 32768, 32769, kernelFrames - 1
+    };
+    for (size_t index = 0; index < boundaries.size(); ++index)
+    {
+        const auto left = 0.2f + 0.03f * static_cast<float> (index);
+        kernel.setSample (0, boundaries[index], left);
+        kernel.setSample (1, boundaries[index], -0.75f * left);
+    }
+    const auto kernelFile = writeAudioFile ("static-non-uniform-long-stereo.wav", false, kernel, sampleRate);
+    struct Render
+    {
+        int latency = 0;
+        int onset = -1;
+        std::vector<float> left, right;
+    } uniform, nonUniform;
+
+    const auto renderImpulse = [&] (int staticProcessing, Render& result)
+    {
+        PkConvAudioProcessor processor;
+        processor.prepareToPlay (sampleRate, 512);
+        setRawParameter (processor, "blockSize", static_cast<float> (staticProcessing == 1 ? 6 : 0));
+        setRawParameter (processor, "staticProcessing", static_cast<float> (staticProcessing));
+        setRawParameter (processor, "wetDry", 1.0f);
+        processor.loadKernelFile (0, kernelFile);
+        runUntil (processor, [&]
+        {
+            return processor.getKernelDisplayData (0).filename == kernelFile.getFileName()
+                && processor.getPreparedStaticBlockSize (0) == 64
+                && processor.getLatencySamples() == (staticProcessing == 1 ? nonUniformLatency : 304);
+        }, 15000);
+        result.latency = processor.getLatencySamples();
+        juce::MidiBuffer midi;
+        constexpr int renderFrames = 57344;
+        for (int offset = 0; offset < renderFrames; offset += 512)
+        {
+            juce::AudioBuffer<float> block (2, 512);
+            block.clear();
+            if (offset == 0)
+            {
+                block.setSample (0, 0, 0.1f);
+                block.setSample (1, 0, 0.1f);
+            }
+            processor.processBlock (block, midi);
+            for (int sample = 0; sample < block.getNumSamples(); ++sample)
+            {
+                const auto left = block.getSample (0, sample);
+                const auto right = block.getSample (1, sample);
+                if (result.onset < 0 && (std::abs (left) > 1.0e-7f || std::abs (right) > 1.0e-7f))
+                    result.onset = offset + sample;
+                result.left.push_back (left);
+                result.right.push_back (right);
+            }
+        }
+    };
+    renderImpulse (0, uniform);
+    renderImpulse (1, nonUniform);
+
+    auto maximumDifference = 0.0f;
+    auto maximumDifferenceSample = size_t {};
+    auto boundaryDifferencesPass = true;
+    for (const auto boundary : boundaries)
+    {
+        const auto uniformSample = static_cast<size_t> (uniform.latency + boundary);
+        const auto nonUniformSample = static_cast<size_t> (nonUniform.latency + boundary);
+        const auto leftDifference = std::abs (uniform.left[uniformSample] - nonUniform.left[nonUniformSample]);
+        const auto rightDifference = std::abs (uniform.right[uniformSample] - nonUniform.right[nonUniformSample]);
+        maximumDifference = juce::jmax (maximumDifference, leftDifference, rightDifference);
+        boundaryDifferencesPass = boundaryDifferencesPass
+            && std::abs (uniform.left[uniformSample]) > 1.0e-6f
+            && std::abs (uniform.right[uniformSample]) > 1.0e-6f;
+    }
+    const auto alignedFrames = juce::jmin (uniform.left.size() - static_cast<size_t> (uniform.latency),
+                                           nonUniform.left.size() - static_cast<size_t> (nonUniform.latency));
+    for (size_t sample = 0; sample < alignedFrames; ++sample)
+    {
+        const auto leftDifference = std::abs (uniform.left[sample + static_cast<size_t> (uniform.latency)]
+                                              - nonUniform.left[sample + static_cast<size_t> (nonUniform.latency)]);
+        const auto rightDifference = std::abs (uniform.right[sample + static_cast<size_t> (uniform.latency)]
+                                               - nonUniform.right[sample + static_cast<size_t> (nonUniform.latency)]);
+        const auto difference = juce::jmax (leftDifference, rightDifference);
+        if (difference > maximumDifference)
+        {
+            maximumDifference = difference;
+            maximumDifferenceSample = sample;
+        }
+    }
+    std::cout << "[INFO] Uniform/Non-Uniform impulse: latency=" << uniform.latency
+              << ", onset=" << uniform.onset << '/' << nonUniform.onset
+              << ", maximum aligned sample difference=" << maximumDifference
+              << " at kernel sample " << maximumDifferenceSample << '\n';
+    check (uniform.latency == 304 && nonUniform.latency == nonUniformLatency
+           && uniform.onset == uniform.latency && nonUniform.onset == nonUniformLatency
+           && boundaryDifferencesPass && maximumDifference < 2.0e-5f,
+           "Non-Uniform onset and all 14 section-boundary taps align to Uniform through the full-kernel tail");
+
+    const auto measureCallbacks = [&] (int staticProcessing)
+    {
+        PkConvAudioProcessor processor;
+        processor.prepareToPlay (sampleRate, 512);
+        setRawParameter (processor, "blockSize", 6.0f);
+        setRawParameter (processor, "staticProcessing", static_cast<float> (staticProcessing));
+        setRawParameter (processor, "wetDry", 1.0f);
+        processor.loadKernelFile (0, kernelFile);
+        runUntil (processor, [&]
+        {
+            return processor.getKernelDisplayData (0).filename == kernelFile.getFileName()
+                && processor.getPreparedStaticBlockSize (0) == (staticProcessing == 1 ? 64 : 4096)
+                && processor.getLatencySamples() == (staticProcessing == 1 ? 304 : 4336);
+        }, 15000);
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> block (2, 512);
+        auto frame = 0;
+        const auto processInput = [&]
+        {
+            for (int sample = 0; sample < block.getNumSamples(); ++sample, ++frame)
+            {
+                const auto value = static_cast<float> (0.04 * std::sin (
+                    juce::MathConstants<double>::twoPi * 337.0 * frame / sampleRate));
+                block.setSample (0, sample, value);
+                block.setSample (1, sample, value * 0.8f);
+            }
+            processor.processBlock (block, midi);
+        };
+        for (int callback = 0; callback < 32; ++callback)
+            processInput();
+        double totalMicroseconds = 0.0;
+        double peakMicroseconds = 0.0;
+        constexpr int measuredCallbacks = 256;
+        for (int callback = 0; callback < measuredCallbacks; ++callback)
+        {
+            for (int sample = 0; sample < block.getNumSamples(); ++sample, ++frame)
+            {
+                const auto value = static_cast<float> (0.04 * std::sin (
+                    juce::MathConstants<double>::twoPi * 337.0 * frame / sampleRate));
+                block.setSample (0, sample, value);
+                block.setSample (1, sample, value * 0.8f);
+            }
+            const auto start = std::chrono::steady_clock::now();
+            processor.processBlock (block, midi);
+            const auto elapsed = std::chrono::duration<double, std::micro> (
+                std::chrono::steady_clock::now() - start).count();
+            totalMicroseconds += elapsed;
+            peakMicroseconds = juce::jmax (peakMicroseconds, elapsed);
+        }
+        return std::pair<double, double> { totalMicroseconds / measuredCallbacks, peakMicroseconds };
+    };
+    const auto uniformTiming = measureCallbacks (0);
+    const auto nonUniformTiming = measureCallbacks (1);
+    std::cout << "[INFO] Callback timing (48 kHz, 512-frame stereo host blocks, 52,000-frame stereo kernel, "
+              << "256 measured callbacks): Uniform avg/peak=" << uniformTiming.first << '/'
+              << uniformTiming.second << " us; Non-Uniform avg/peak=" << nonUniformTiming.first
+              << '/' << nonUniformTiming.second << " us\n";
 }
 
 void testDirectStaticBlockSizeSwitchDuringPlayback()
@@ -865,10 +1036,89 @@ void testDirectStaticBlockSizeSwitchDuringPlayback()
            "Static Block Size switches both directions during continuous playback and discards a superseded size");
 }
 
+void testStaticProcessingModeSwitchAndSliderRetain()
+{
+    constexpr double sampleRate = 48000.0;
+    const auto kernelFile = writeAudioFile ("static-mode-switch-stereo.wav", false,
+        makeNoiseKernel (2, 52000), sampleRate);
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (sampleRate, 512);
+    setRawParameter (processor, "blockSize", 2.0f);
+    setRawParameter (processor, "staticProcessing", 1.0f);
+    setRawParameter (processor, "wetDry", 1.0f);
+    processor.loadKernelFile (0, kernelFile);
+    processor.loadKernelFile (1, kernelFile);
+    const auto bothNonUniformReady = [&]
+    {
+        return processor.getKernelDisplayData (0).filename == kernelFile.getFileName()
+            && processor.getKernelDisplayData (1).filename == kernelFile.getFileName()
+            && processor.getPreparedStaticBlockSize (0) == 64
+            && processor.getPreparedStaticBlockSize (1) == 64
+            && processor.getLatencySamples() == 368;
+    };
+    runUntil (processor, bothNonUniformReady, 20000);
+
+    setRawParameter (processor, "blockSize", 8.0f);
+    juce::MidiBuffer midi;
+    for (int callback = 0; callback < 24; ++callback)
+    {
+        juce::AudioBuffer<float> silence (2, 512);
+        silence.clear();
+        processor.processBlock (silence, midi);
+        juce::Thread::sleep (1);
+    }
+    const auto sliderLeavesNonUniformEngines = processor.getPreparedStaticBlockSize (0) == 64
+        && processor.getPreparedStaticBlockSize (1) == 64 && processor.getLatencySamples() == 368;
+
+    setRawParameter (processor, "staticProcessing", 0.0f);
+    runUntil (processor, [&]
+    {
+        return processor.getPreparedStaticBlockSize (0) == 16384
+            && processor.getPreparedStaticBlockSize (1) == 16384
+            && processor.getLatencySamples() == 33008;
+    }, 20000);
+    const auto sliderRetainedForUniform = juce::roundToInt (
+        processor.parameters.getRawParameterValue ("blockSize")->load()) == 8;
+
+    setRawParameter (processor, "staticProcessing", 1.0f);
+    runUntil (processor, bothNonUniformReady, 20000);
+    setRawParameter (processor, "routing", 1.0f);
+    setRawParameter (processor, "conv2Mode", 1.0f);
+    runUntil (processor, [&]
+    {
+        return processor.getPreparedStaticBlockSize (0) == 64
+            && processor.getDynamicKernelLength (1) > 0
+            && processor.getLatencySamples() == 304;
+    }, 20000);
+    juce::AudioBuffer<float> impulse (2, 1024);
+    impulse.clear();
+    impulse.setSample (0, 0, 0.1f);
+    impulse.setSample (1, 0, 0.1f);
+    processor.processBlock (impulse, midi);
+    auto mixedOnset = -1;
+    for (int sample = 0; sample < impulse.getNumSamples(); ++sample)
+        if (std::abs (impulse.getSample (0, sample)) > 1.0e-7f)
+        {
+            mixedOnset = sample;
+            break;
+        }
+    const auto mixedLatency = processor.getLatencySamples();
+    if (mixedOnset != mixedLatency || processor.getPreparedStaticBlockSize (0) != 64
+        || processor.getDynamicKernelLength (1) <= 0)
+        std::cout << "[INFO] Mixed Static/Dynamic alignment: static=" << processor.getPreparedStaticBlockSize (0)
+                  << ", dynamic frames=" << processor.getDynamicKernelLength (1)
+                  << ", latency=" << mixedLatency << ", onset=" << mixedOnset << '\n';
+    check (processor.getPreparedStaticBlockSize (0) == 64 && processor.getDynamicKernelLength (1) > 0
+           && sliderLeavesNonUniformEngines && sliderRetainedForUniform
+           && mixedLatency == 304 && mixedOnset == 304,
+           "Both Static stages switch modes, Non-Uniform ignores slider rebuilds, and the selected Block Size is retained");
+}
+
 void testDynamicBothStagesFiniteAndStateRoundTrip()
 {
     PkConvAudioProcessor processor;
     processor.prepareToPlay (48000.0, 512);
+    setRawParameter (processor, "staticProcessing", 1.0f);
     const auto file = writeAudioFile ("dynamic-long-stereo.wav", false, makeKernel (2, 50000), 48000.0);
     for (int stage = 0; stage < 2; ++stage)
     {
@@ -1575,19 +1825,71 @@ void testRoutingSelectorAlignment()
         editor->setSize (width, height);
         auto* serial = findNamedComponent (*editor, "routingSerial");
         auto* parallel = findNamedComponent (*editor, "routingParallel");
-        auto* staticButton = findNamedComponent (*editor, "convolutionType1Static");
         auto* dspLabel = findNamedComponent (*editor, "dspLoadLabel");
-        if (serial == nullptr || parallel == nullptr || staticButton == nullptr || dspLabel == nullptr)
+        auto* configuration = findNamedComponent (*editor, "configurationLabel");
+        auto* blockProcessing = findNamedComponent (*editor, "blockProcessingLabel");
+        auto* uniform = findNamedComponent (*editor, "staticProcessingUniform");
+        auto* nonUniform = findNamedComponent (*editor, "staticProcessingNonUniform");
+        if (serial == nullptr || parallel == nullptr || dspLabel == nullptr || configuration == nullptr
+            || blockProcessing == nullptr || uniform == nullptr || nonUniform == nullptr)
             return false;
-        const auto pairCentre = (serial->getX() + parallel->getRight()) / 2;
-        return std::abs (pairCentre - width / 2) <= 1
-            && std::abs (serial->getBounds().getCentreY() - dspLabel->getBounds().getCentreY()) <= 1
-            && serial->getWidth() == staticButton->getWidth()
-            && serial->getHeight() == staticButton->getHeight()
-            && serial->getRight() == parallel->getX();
+        const auto centreY = dspLabel->getBounds().getCentreY();
+        const auto normalGroupGap = configuration->getX() - dspLabel->getRight();
+        const auto blockGroupGap = blockProcessing->getX() - parallel->getRight();
+        const auto labelButtonGapOne = serial->getX() - configuration->getRight();
+        const auto labelButtonGapTwo = uniform->getX() - blockProcessing->getRight();
+        const auto allCentred = std::abs (serial->getBounds().getCentreY() - centreY) <= 1
+            && std::abs (parallel->getBounds().getCentreY() - centreY) <= 1
+            && std::abs (configuration->getBounds().getCentreY() - centreY) <= 1
+            && std::abs (blockProcessing->getBounds().getCentreY() - centreY) <= 1
+            && std::abs (uniform->getBounds().getCentreY() - centreY) <= 1
+            && std::abs (nonUniform->getBounds().getCentreY() - centreY) <= 1;
+        return dspLabel->getX() < configuration->getX()
+            && configuration->getRight() < serial->getX()
+            && serial->getRight() == parallel->getX()
+            && parallel->getRight() < blockProcessing->getX()
+            && blockProcessing->getRight() < uniform->getX()
+            && uniform->getRight() == nonUniform->getX()
+            && nonUniform->getRight() < width - 12
+            && normalGroupGap >= 28 && normalGroupGap <= 36
+            && blockGroupGap >= 28 && blockGroupGap <= 36
+            && labelButtonGapOne == 6 && labelButtonGapTwo == 6
+            && allCentred && serial->getHeight() == uniform->getHeight()
+            && serial->getWidth() == parallel->getWidth()
+            && uniform->getWidth() == nonUniform->getWidth();
     };
     check (alignedAtSize (1248, 660) && alignedAtSize (1080, 624),
-           "Serial/Parallel selector matches Static/Dynamic button sizing and stays centered at normal and minimum editor sizes");
+           "DSP row controls stay left-to-right, aligned and non-overlapping at default and minimum editor sizes");
+
+    auto* uniformButton = findNamedComponent (*editor, "staticProcessingUniform");
+    auto* nonUniformButton = findNamedComponent (*editor, "staticProcessingNonUniform");
+    auto* blockSliderForMode = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "blockSize"));
+    auto modeButtonsFit = uniformButton != nullptr && nonUniformButton != nullptr
+        && blockSliderForMode != nullptr && blockSliderForMode->isEnabled();
+    const auto retainedBlockSize = blockSliderForMode != nullptr ? blockSliderForMode->getValue() : -1.0;
+    if (modeButtonsFit)
+        if (auto* button = dynamic_cast<juce::Button*> (nonUniformButton))
+        {
+            button->setToggleState (true, juce::sendNotificationSync);
+            modeButtonsFit = ! blockSliderForMode->isEnabled()
+                && std::abs (blockSliderForMode->getValue() - retainedBlockSize) < 0.001;
+            if (auto* uniformModeButton = dynamic_cast<juce::Button*> (uniformButton))
+                uniformModeButton->setToggleState (true, juce::sendNotificationSync);
+            modeButtonsFit = modeButtonsFit && blockSliderForMode->isEnabled()
+                && std::abs (blockSliderForMode->getValue() - retainedBlockSize) < 0.001;
+        }
+    const auto* staticProcessing = processor.parameters.getRawParameterValue ("staticProcessing");
+    check (modeButtonsFit && staticProcessing != nullptr
+           && juce::roundToInt (staticProcessing->load()) == 0,
+           "Block Processing buttons toggle Block Size off and on while retaining its selected value");
+
+    PkConvAudioProcessor restoredNonUniform;
+    setRawParameter (restoredNonUniform, "staticProcessing", 1.0f);
+    std::unique_ptr<juce::AudioProcessorEditor> restoredEditor (restoredNonUniform.createEditor());
+    auto* restoredBlockSlider = dynamic_cast<juce::Slider*> (
+        findNamedComponent (*restoredEditor, "blockSize"));
+    check (restoredBlockSlider != nullptr && ! restoredBlockSlider->isEnabled(),
+           "Editor opened with restored Non-Uniform mode disables Block Size");
 
     auto rowsAlignedAtSize = [&] (int width, int height)
     {
@@ -1661,7 +1963,9 @@ int main()
     testIndependentStagesAndSerialConvolution();
     testDynamicDefaultsAndScanControls();
     testStaticBlockSizesAndOutput();
+    testNonUniformStaticSectionsAndTiming();
     testDirectStaticBlockSizeSwitchDuringPlayback();
+    testStaticProcessingModeSwitchAndSliderRetain();
     testDynamicBothStagesFiniteAndStateRoundTrip();
     testDynamicHeldFilterDoesNotDip();
     testDynamicLevelAndWindowLength();

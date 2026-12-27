@@ -83,6 +83,8 @@ private:
     void updateStageDisplay (int stage);
     void updateDynamicControls (int stage);
     void updateRoutingControls();
+    void updateStaticProcessingControls();
+    void updateBlockSizeEnabledState();
     void updateDynamicValueDisplay (int stage, int control);
     void updateBlockSizeValueDisplay();
     static juce::ApplicationProperties& getApplicationProperties();
@@ -102,6 +104,10 @@ private:
     juce::Label blockSizeLabel;
     juce::Label blockSizeValue;
     juce::Label dspLoadLabel;
+    juce::Label configurationLabel;
+    juce::Label blockProcessingLabel;
+    std::array<juce::TextButton, 2> staticProcessingButtons { juce::TextButton { "Uniform" },
+                                                               juce::TextButton { "Non-Uniform" } };
     std::array<juce::TextButton, 2> routingButtons { juce::TextButton { "Serial" },
                                                      juce::TextButton { "Parallel" } };
     juce::AudioProcessorValueTreeState::ButtonAttachment pluginOnAttachment;
