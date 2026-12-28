@@ -115,6 +115,8 @@ private:
                          int offset, int numSamples, int channels) noexcept;
     bool payloadHasConvolver (const InstallPayload* payload) const noexcept;
     void retirePayloadFromAudioThread (int stage, InstallPayload* payload) noexcept;
+    void renderAuditionBlock (juce::AudioBuffer<float>& buffer, int offset,
+                              int numSamples, int channels) noexcept;
     void processLimiter (juce::AudioBuffer<float>& buffer, int startSample, int numSamples) noexcept;
     void updateDspLoad (std::chrono::steady_clock::time_point blockStart, int samples) noexcept;
 

@@ -1196,8 +1196,18 @@ void testDirectStaticBlockSizeSwitchDuringPlayback()
     }
     const auto returnedTo64 = switchDuringPlayback (128, 0, 64);
     const auto switchedUp = switchDuringPlayback (64, 8, 16384);
+    const auto switchedDownTo1K = switchDuringPlayback (16384, 4, 1024);
+    const auto switchedDownTo512 = switchDuringPlayback (1024, 3, 512);
+    const auto switchedUpTo1K = switchDuringPlayback (512, 4, 1024);
+    const auto switchedUpAcrossThreshold = switchDuringPlayback (1024, 5, 2048);
+    const auto switchedDownAcrossThreshold = switchDuringPlayback (2048, 4, 1024);
+    const auto switchedDownTo256 = switchDuringPlayback (1024, 2, 256);
+    const auto switchedUpFrom256 = switchDuringPlayback (256, 4, 1024);
     const auto pluginStayedOn = processor.parameters.getRawParameterValue ("pluginOn")->load() > 0.5f;
     check (switchedDown && reachedLatestSize && ! stale16KWasInstalled && returnedTo64 && switchedUp
+           && switchedDownTo1K && switchedDownTo512 && switchedUpTo1K
+           && switchedUpAcrossThreshold && switchedDownAcrossThreshold
+           && switchedDownTo256 && switchedUpFrom256
            && pluginStayedOn && allFinite && outputWasAudible,
            "Static Block Size switches both directions during continuous playback and discards a superseded size");
 }
@@ -1726,7 +1736,7 @@ void testReplacementStressAndWaveforms()
 
 void testWaveformTimeAxisTicks()
 {
-    const auto font = juce::Font (juce::FontOptions (8.0f));
+    const auto font = juce::Font (juce::FontOptions (11.2f));
     const auto checkAxis = [&] (double durationSeconds, int plotX, int plotWidth,
                                 const juce::StringArray& expectedLabels,
                                 const juce::String& testName)
@@ -1776,6 +1786,46 @@ void testWaveformTimeAxisTicks()
     }
     check (longAxisReadable,
            "hour-long axis keeps integer-second ticks separated at minimum editor width");
+
+    auto waveformData = std::make_shared<PkConvAudioProcessor::WaveformData>();
+    waveformData->channels[0].samples.assign (64, 0.1f);
+    PkConvAudioProcessor processor;
+    KernelWaveform waveform ("Kernel 1", 0, processor);
+    auto labelLayoutFits = true;
+    for (const auto size : { juce::Point<int> (484, 117), juce::Point<int> (564, 153) })
+    {
+        waveform.setSize (size.x, size.y);
+        PkConvAudioProcessor::KernelDisplayData data;
+        data.channelCount = 1;
+        data.durationSeconds = 132.08;
+        data.waveform = waveformData;
+        waveform.setData (data, {});
+
+        constexpr int inset = 12;
+        constexpr int labelHeight = 20;
+        constexpr int labelTopPadding = 2;
+        constexpr int labelBottomPadding = 9;
+        constexpr int plotGap = 6;
+        const auto plotWidth = size.x - 2 * inset;
+        const auto plotBottom = size.y - labelBottomPadding - labelHeight - plotGap;
+        const auto ticks = PkConvEditorUI::makeWaveformTimeTicks (
+            data.durationSeconds, inset, plotWidth, font);
+        const auto* auditionButton = waveform.getChildComponent (0);
+        labelLayoutFits = labelLayoutFits && ! ticks.empty() && auditionButton != nullptr
+            && ticks.front().labelX >= inset
+            && ticks.back().labelX + ticks.back().labelWidth <= inset + plotWidth;
+        if (auditionButton == nullptr)
+            continue;
+        const auto buttonBounds = auditionButton->getBounds();
+        for (const auto& tick : ticks)
+        {
+            const juce::Rectangle<int> labelBounds (tick.labelX, plotBottom + labelTopPadding,
+                                                     tick.labelWidth, labelHeight);
+            labelLayoutFits = labelLayoutFits && ! buttonBounds.intersects (labelBounds);
+        }
+    }
+    check (labelLayoutFits,
+           "11.2-unit waveform labels fit at minimum/default sizes and clear the audition button");
 }
 
 void testBypassSerialPathAndLimiter()
@@ -1854,7 +1904,10 @@ void testKernelAuditionTransportAndState()
     }
     const auto file = writeAudioFile ("audition-stereo.wav", false, source, 48000.0);
     processor.loadKernelFile (0, file);
-    runUntil (processor, [&] { return processor.getKernelDisplayData (0).channelCount == 2; });
+    processor.loadKernelFile (1, file);
+    runUntil (processor, [&] { return processor.getKernelDisplayData (0).channelCount == 2
+                                   && processor.getKernelDisplayData (1).channelCount == 2; });
+    processor.parameters.getParameter ("pluginOn")->setValueNotifyingHost (0.0f);
     processor.playAudition (0);
     juce::MidiBuffer midi;
     juce::AudioBuffer<float> output (2, 256);
@@ -1864,12 +1917,54 @@ void testKernelAuditionTransportAndState()
            && std::abs (output.getSample (1, 200) - 0.125f) < 2.0e-4f,
            "audition plays original stereo samples at unity, independently of Dry/Wet");
     check (std::abs (processor.getAuditionHead (0) - 256.0 / 48000.0) < 1.0e-9,
-           "audition PlayHead advances by rendered frames");
+           "Plugin Off still runs audition with convolution latency present");
 
-    processor.pauseAudition (0);
-    processor.setAuditionHome (0, 0.010);
-    check (std::abs (processor.getAuditionHead (0) - 256.0 / 48000.0) < 1.0e-9,
+    processor.parameters.getParameter ("pluginOn")->setValueNotifyingHost (1.0f);
+    output.clear();
+    processor.processBlock (output, midi);
+    const auto onHead = processor.getAuditionHead (0);
+    processor.parameters.getParameter ("pluginOn")->setValueNotifyingHost (0.0f);
+    output.clear();
+    processor.processBlock (output, midi);
+    check (std::abs (onHead - 512.0 / 48000.0) < 1.0e-9
+           && std::abs (processor.getAuditionHead (0) - 768.0 / 48000.0) < 1.0e-9,
+           "switching Plugin On and Off during audition keeps the current play position");
+
+    processor.playAudition (1);
+    output.clear();
+    processor.processBlock (output, midi);
+    check (! processor.isAuditionPlaying (0) && processor.isAuditionPlaying (1),
+           "starting the other kernel audition stops the first");
+    output.clear();
+    processor.processBlock (output, midi);
+    check (std::abs (output.getSample (0, 200) + 0.25f) < 2.0e-4f
+           && std::abs (processor.getAuditionHead (1) - 256.0 / 48000.0) < 1.0e-9,
+           "second audition starts at its own PlayHome while Plugin Off");
+
+    processor.pauseAudition (1);
+    processor.setAuditionHome (1, 0.010);
+    check (std::abs (processor.getAuditionHead (1) - 256.0 / 48000.0) < 1.0e-9,
            "changing PlayHome while stopped preserves the stopped PlayHead");
+
+    juce::AudioBuffer<float> bypassAfterAudition (2, 256);
+    juce::AudioBuffer<float> lastBypassBlock (2, 256);
+    for (int blockIndex = 0; blockIndex < 5; ++blockIndex)
+    {
+        bypassAfterAudition.clear();
+        for (int sample = 0; sample < bypassAfterAudition.getNumSamples(); ++sample)
+        {
+            bypassAfterAudition.setSample (0, sample, 0.03f);
+            bypassAfterAudition.setSample (1, sample, -0.02f);
+        }
+        processor.processBlock (bypassAfterAudition, midi);
+        if (blockIndex == 4)
+            lastBypassBlock.makeCopyOf (bypassAfterAudition);
+    }
+    check (! processor.isAuditionPlaying (1)
+           && std::abs (lastBypassBlock.getSample (0, 250) - 0.03f) < 2.0e-4f
+           && std::abs (lastBypassBlock.getSample (1, 250) + 0.02f) < 2.0e-4f,
+           "stopped audition returns to latency-aligned Plugin Off passthrough");
+
     juce::MemoryBlock state;
     processor.getStateInformation (state);
     PkConvAudioProcessor restored;
@@ -1896,13 +1991,28 @@ void testKernelAuditionTransportAndState()
     const auto monoFile = writeAudioFile ("audition-mono.wav", false, monoSource, 48000.0);
     mono.loadKernelFile (0, monoFile);
     runUntil (mono, [&] { return mono.getKernelDisplayData (0).channelCount == 1; });
+    setRawParameter (mono, PkConvAudioProcessor::dynamicParameterId (0, "Mode"), 1.0f);
+    advanceProcessor (mono, 200, false);
+    setRawParameter (mono, "pluginOn", 0.0f);
+    runUntil (mono, [&] { return mono.getDynamicKernelLength (0) > 0; });
+    check (mono.getLatencySamples() == 240,
+           "Dynamic stage contributes no convolution latency for Plugin Off audition test");
     mono.playAudition (0);
     juce::AudioBuffer<float> monoOutput (2, 256);
     monoOutput.clear();
     mono.processBlock (monoOutput, midi);
     check (std::abs (monoOutput.getSample (0, 200) - 0.25f) < 2.0e-4f
            && std::abs (monoOutput.getSample (1, 200) - 0.25f) < 2.0e-4f,
-           "mono audition duplicates to both stereo outputs at unity");
+           "Plugin Off audition runs through the zero-convolution-latency early-return case");
+    mono.pauseAudition (0);
+    advanceProcessor (mono, 256, false);
+    juce::AudioBuffer<float> zeroLatencyDry (2, 256);
+    zeroLatencyDry.setSample (0, 0, 0.125f);
+    zeroLatencyDry.setSample (1, 0, -0.0625f);
+    mono.processBlock (zeroLatencyDry, midi);
+    check (std::abs (zeroLatencyDry.getSample (0, 0) - 0.125f) < 1.0e-6f
+           && std::abs (zeroLatencyDry.getSample (1, 0) + 0.0625f) < 1.0e-6f,
+           "idle Plugin Off passes input immediately with zero convolution latency");
 }
 
 void testSerialParallelRouting()
@@ -2275,6 +2385,255 @@ void runMessiaenLongKernelHarness()
     check (maxDifference < 2.0e-4 && tailPeak > 1.0e-5,
            "Messiaen sliced tail matches JUCE full-kernel output and retains the complete tail");
 }
+
+void runUniformTimingHarness()
+{
+    const auto path = juce::SystemStats::getEnvironmentVariable ("PKCONV_MESSIAEN_WAV", {});
+    if (path.isEmpty())
+        return;
+    const juce::File wavFile (path);
+    juce::AudioFormatManager formats;
+    formats.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (wavFile));
+    check (reader != nullptr, "Uniform timing harness can decode supplied WAV");
+    if (reader == nullptr)
+        return;
+    const auto sampleRate = reader->sampleRate;
+    const auto frames = static_cast<int> (reader->lengthInSamples);
+    juce::AudioBuffer<float> input (2, frames);
+    reader->read (&input, 0, frames, 0, true, true);
+    double maxEnergy = 0.0;
+    for (int channel = 0; channel < input.getNumChannels(); ++channel)
+    {
+        double energy = 0.0;
+        for (int sample = 0; sample < frames; ++sample)
+        {
+            const auto value = static_cast<double> (input.getSample (channel, sample));
+            energy += value * value;
+        }
+        maxEnergy = juce::jmax (maxEnergy, energy);
+    }
+    juce::AudioBuffer<float> normalizedKernel (input);
+    normalizedKernel.applyGain (static_cast<float> (1.0 / std::sqrt (maxEnergy)));
+
+    const auto compareWithJuice = [&] (int blockSize)
+    {
+        auto referenceKernel = juce::AudioBuffer<float> (normalizedKernel);
+        juce::dsp::Convolution reference (juce::dsp::Convolution::Latency { blockSize });
+        reference.loadImpulseResponse (std::move (referenceKernel), sampleRate,
+            juce::dsp::Convolution::Stereo::yes, juce::dsp::Convolution::Trim::no,
+            juce::dsp::Convolution::Normalise::no);
+        reference.prepare ({ sampleRate, static_cast<juce::uint32> (blockSize), 2 });
+        reference.reset();
+
+        PkConvAudioProcessor processor;
+        processor.prepareToPlay (sampleRate, 64);
+        const auto choice = blockSize == 512 ? 3.0f : blockSize == 1024 ? 4.0f
+            : blockSize == 2048 ? 5.0f : 8.0f;
+        setRawParameter (processor, "blockSize", choice);
+        setRawParameter (processor, "staticProcessing", 0.0f);
+        setRawParameter (processor, "wetDry", 1.0f);
+        processor.loadKernelFile (0, wavFile);
+        runUntil (processor, [&]
+        {
+            return processor.getKernelDisplayData (0).filename == wavFile.getFileName()
+                && processor.getPreparedStaticBlockSize (0) == blockSize
+                && processor.getLatencySamples() == blockSize + 220;
+        }, 30000);
+
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> pluginBlock (2, 64), referenceBlock (2, 64);
+        for (int warm = 0; warm < 8192; warm += 64)
+        {
+            pluginBlock.clear();
+            referenceBlock.clear();
+            processor.processBlock (pluginBlock, midi);
+            auto audio = juce::dsp::AudioBlock<float> (referenceBlock);
+            juce::dsp::ProcessContextReplacing<float> context (audio);
+            reference.process (context);
+        }
+
+        const auto latency = processor.getLatencySamples();
+        const auto renderFrames = frames + latency + 64;
+        std::vector<float> pluginLeft (static_cast<size_t> (renderFrames));
+        std::vector<float> pluginRight (static_cast<size_t> (renderFrames));
+        std::vector<float> referenceLeft (static_cast<size_t> (renderFrames));
+        std::vector<float> referenceRight (static_cast<size_t> (renderFrames));
+        int onset = -1;
+        int referenceOnset = -1;
+        for (int offset = 0; offset < renderFrames; offset += 64)
+        {
+            pluginBlock.clear();
+            referenceBlock.clear();
+            if (offset == 0)
+            {
+                pluginBlock.setSample (0, 0, 0.001f);
+                pluginBlock.setSample (1, 0, -0.0005f);
+                referenceBlock.setSample (0, 0, 0.001f);
+                referenceBlock.setSample (1, 0, -0.0005f);
+            }
+            processor.processBlock (pluginBlock, midi);
+            auto audio = juce::dsp::AudioBlock<float> (referenceBlock);
+            juce::dsp::ProcessContextReplacing<float> context (audio);
+            reference.process (context);
+            for (int sample = 0; sample < 64 && offset + sample < renderFrames; ++sample)
+            {
+                const auto frame = static_cast<size_t> (offset + sample);
+                pluginLeft[frame] = pluginBlock.getSample (0, sample);
+                pluginRight[frame] = pluginBlock.getSample (1, sample);
+                referenceLeft[frame] = referenceBlock.getSample (0, sample);
+                referenceRight[frame] = referenceBlock.getSample (1, sample);
+                if (onset < 0 && (std::abs (pluginLeft[frame]) > 1.0e-10f
+                                  || std::abs (pluginRight[frame]) > 1.0e-10f))
+                    onset = offset + sample;
+                if (referenceOnset < 0 && (std::abs (referenceLeft[frame]) > 1.0e-10f
+                                           || std::abs (referenceRight[frame]) > 1.0e-10f))
+                    referenceOnset = offset + sample;
+            }
+        }
+        double maxDifference = 0.0;
+        double squaredDifference = 0.0;
+        double tailPeak = 0.0;
+        for (int sample = 0; sample < frames; ++sample)
+        {
+            const auto pluginFrame = static_cast<size_t> (latency + sample);
+            const auto referenceFrame = static_cast<size_t> (blockSize + sample);
+            for (int channel = 0; channel < 2; ++channel)
+            {
+                const auto pluginValue = channel == 0 ? pluginLeft[pluginFrame] : pluginRight[pluginFrame];
+                const auto referenceValue = channel == 0
+                    ? referenceLeft[referenceFrame] : referenceRight[referenceFrame];
+                const auto difference = static_cast<double> (pluginValue) - referenceValue;
+                maxDifference = juce::jmax (maxDifference, std::abs (difference));
+                squaredDifference += difference * difference;
+                if (sample > frames * 3 / 4)
+                    tailPeak = juce::jmax (tailPeak, std::abs (static_cast<double> (pluginValue)));
+            }
+        }
+        const auto rms = std::sqrt (squaredDifference / static_cast<double> (2 * frames));
+        std::cout << "[INFO] Uniform " << blockSize << " vs JUCE: onset plugin/reference="
+                  << onset << '/' << referenceOnset
+                  << ", latency=" << latency << ", max/RMS=" << maxDifference << '/' << rms
+                  << ", final-quarter tail peak=" << tailPeak << '\n';
+        check (onset == referenceOnset + 220 && latency == blockSize + 220 && maxDifference < 2.0e-6
+               && tailPeak > 1.0e-9,
+               "Large Uniform block preserves JUCE onset, latency, output and complete tail");
+    };
+
+    const auto doOutputComparison = juce::SystemStats::getEnvironmentVariable (
+        "PKCONV_UNIFORM_COMPARE", {}).isNotEmpty();
+    for (const auto blockSize : { 64, 128, 256, 512, 1024, 2048, 16384 })
+    {
+        if (doOutputComparison && (blockSize == 512 || blockSize == 1024))
+            compareWithJuice (blockSize);
+        PkConvAudioProcessor processor;
+        processor.prepareToPlay (sampleRate, 64);
+        const auto choice = blockSize == 64 ? 0.0f : blockSize == 128 ? 1.0f
+            : blockSize == 256 ? 2.0f : blockSize == 512 ? 3.0f
+            : blockSize == 1024 ? 4.0f : blockSize == 2048 ? 5.0f : 8.0f;
+        setRawParameter (processor, "blockSize", choice);
+        setRawParameter (processor, "staticProcessing", 0.0f);
+        setRawParameter (processor, "wetDry", 1.0f);
+        processor.loadKernelFile (0, wavFile);
+        runUntil (processor, [&]
+        {
+            return processor.getPreparedStaticBlockSize (0) == blockSize
+                && processor.getLatencySamples() == blockSize + 220;
+        }, 30000);
+
+        constexpr int callbackSize = 64;
+        const auto warmupFrames = juce::jmin (frames / 2, juce::roundToInt (sampleRate * 4.0));
+        const auto timingFrames = juce::jmin (frames - warmupFrames,
+                                               juce::roundToInt (sampleRate * 2.0));
+        const auto callbackCount = (timingFrames + callbackSize - 1) / callbackSize;
+        std::vector<double> timings;
+        timings.reserve (static_cast<size_t> (callbackCount));
+        juce::AudioBuffer<float> block (2, callbackSize);
+        juce::MidiBuffer midi;
+        for (int startFrame = 0; startFrame < warmupFrames; startFrame += callbackSize)
+        {
+            block.clear();
+            for (int channel = 0; channel < 2; ++channel)
+                block.copyFrom (channel, 0, input, channel, startFrame, callbackSize);
+            processor.processBlock (block, midi);
+        }
+        for (int callback = 0; callback < callbackCount; ++callback)
+        {
+            const auto startFrame = warmupFrames + callback * callbackSize;
+            const auto count = juce::jmin (callbackSize, timingFrames - startFrame);
+            block.clear();
+            for (int channel = 0; channel < 2; ++channel)
+                block.copyFrom (channel, 0, input, channel, startFrame, count);
+            const auto start = std::chrono::steady_clock::now();
+            processor.processBlock (block, midi);
+            timings.push_back (std::chrono::duration<double, std::micro> (
+                std::chrono::steady_clock::now() - start).count());
+        }
+        double total = 0.0;
+        double worst = 0.0;
+        double worstFour = 0.0;
+        for (size_t i = 0; i < timings.size(); ++i)
+        {
+            total += timings[i];
+            worst = juce::jmax (worst, timings[i]);
+            if (i + 4 <= timings.size())
+                worstFour = juce::jmax (worstFour,
+                    timings[i] + timings[i + 1] + timings[i + 2] + timings[i + 3]);
+        }
+        std::cout << "[INFO] Uniform " << blockSize << " timing, 44.1 kHz/64, " << timingFrames
+                  << " samples / " << callbackCount
+                  << " callbacks: avg/worst/worst-four="
+                  << total / static_cast<double> (timings.size()) << '/' << worst << '/' << worstFour
+                  << " us\n";
+
+        if (blockSize == 128)
+        {
+            processor.playAudition (0);
+            const auto measureAudition = [&] (bool pluginOn)
+            {
+                setRawParameter (processor, "pluginOn", pluginOn ? 1.0f : 0.0f);
+                std::vector<double> auditionTimings;
+                auditionTimings.reserve (static_cast<size_t> (callbackCount));
+                for (int callback = 0; callback < callbackCount; ++callback)
+                {
+                    const auto startFrame = warmupFrames + timingFrames + callback * callbackSize;
+                    const auto sourceFrame = startFrame % (frames - callbackSize);
+                    block.clear();
+                    for (int channel = 0; channel < 2; ++channel)
+                        block.copyFrom (channel, 0, input, channel, sourceFrame, callbackSize);
+                    const auto start = std::chrono::steady_clock::now();
+                    processor.processBlock (block, midi);
+                    auditionTimings.push_back (std::chrono::duration<double, std::micro> (
+                        std::chrono::steady_clock::now() - start).count());
+                }
+                auto auditionTotal = 0.0;
+                auto auditionWorst = 0.0;
+                auto auditionWorstFour = 0.0;
+                for (size_t i = 0; i < auditionTimings.size(); ++i)
+                {
+                    auditionTotal += auditionTimings[i];
+                    auditionWorst = juce::jmax (auditionWorst, auditionTimings[i]);
+                    if (i + 4 <= auditionTimings.size())
+                        auditionWorstFour = juce::jmax (auditionWorstFour,
+                            auditionTimings[i] + auditionTimings[i + 1]
+                                + auditionTimings[i + 2] + auditionTimings[i + 3]);
+                }
+                std::cout << "[INFO] Uniform 128 kernel audition, Plugin "
+                          << (pluginOn ? "On" : "Off") << ", 44.1 kHz/64: avg/worst/worst-four="
+                          << auditionTotal / static_cast<double> (auditionTimings.size()) << '/'
+                          << auditionWorst << '/' << auditionWorstFour << " us\n";
+            };
+            measureAudition (true);
+            const auto headWithPluginOn = processor.getAuditionHead (0);
+            measureAudition (false);
+            check (processor.isAuditionPlaying (0)
+                   && processor.getAuditionHead (0) > headWithPluginOn,
+                   "kernel audition continues while Plugin On is switched Off during timing");
+            processor.pauseAudition (0);
+            setRawParameter (processor, "pluginOn", 1.0f);
+        }
+    }
+}
 }
 
 int main()
@@ -2284,7 +2643,10 @@ int main()
     std::cout << "pkConv processor checks\n";
     if (juce::SystemStats::getEnvironmentVariable ("PKCONV_MESSIAEN_WAV", {}).isNotEmpty())
     {
-        runMessiaenLongKernelHarness();
+        if (juce::SystemStats::getEnvironmentVariable ("PKCONV_UNIFORM_TIMING", {}).isNotEmpty())
+            runUniformTimingHarness();
+        else
+            runMessiaenLongKernelHarness();
         std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
         return failures == 0 ? 0 : 1;
     }

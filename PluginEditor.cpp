@@ -401,7 +401,7 @@ void KernelWaveform::resized()
 {
     auto area = getLocalBounds().reduced (ui (12), ui (9));
     area.removeFromTop (ui (22));
-    const auto labelHeight = ui (18);
+    const auto labelHeight = ui (20);
     const auto plotBottom = area.getBottom() - labelHeight - ui (6);
     const auto previousDiameter = ui (21);
     const auto diameter = juce::roundToInt (static_cast<float> (previousDiameter) * 1.5f);
@@ -506,13 +506,14 @@ void KernelWaveform::paint (juce::Graphics& g)
         return;
     }
 
-    const auto labelHeight = ui (18);
+    const auto labelHeight = ui (20);
     auto plot = area;
     plot.removeFromBottom (labelHeight + ui (6));
     const auto laneCount = data.channelCount == 2 ? 2 : 1;
     const auto laneHeight = plot.getHeight() / laneCount;
     const auto plotWidth = juce::jmax (1, plot.getWidth());
-    const auto labelFont = uiFont (10.0f);
+    auto labelFont = uiFont (10.0f);
+    labelFont.setHeight (labelFont.getHeight() * 1.4f);
     g.setFont (labelFont);
     const auto ticks = PkConvEditorUI::makeWaveformTimeTicks (
         data.durationSeconds, plot.getX(), plotWidth, labelFont);

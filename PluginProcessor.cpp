@@ -210,6 +210,158 @@ private:
     std::uint64_t taskSample = 0;
 };
 
+class SlicedUniformConvolver
+{
+public:
+    static constexpr int chunkCount = 16;
+
+    SlicedUniformConvolver (int channelCount, int size, const juce::AudioBuffer<float>& kernel)
+        : channels (juce::jlimit (1, 2, channelCount)), blockSize (size), fftSize (size * 2),
+          partitionCount ((kernel.getNumSamples() + size - 1) / size),
+          olderPartitionCount (juce::jmax (0, partitionCount - 1)),
+          activeChunks (juce::jmin (chunkCount,
+              juce::jmin (olderPartitionCount, juce::jmax (1, size / 64)))),
+          bins (fftSize / 2 + 1), fftOrder (juce::roundToInt (std::log2 (fftSize))), fft (fftOrder),
+          impulseSpectra (static_cast<size_t> (channels * partitionCount) * static_cast<size_t> (bins)),
+          inputSpectra (static_cast<size_t> (channels * partitionCount) * static_cast<size_t> (bins)),
+          fftInput (static_cast<size_t> (fftSize)), fftOutput (static_cast<size_t> (fftSize)),
+          accumulator (static_cast<size_t> (channels) * static_cast<size_t> (bins)),
+          inputBlock (static_cast<size_t> (channels * blockSize)),
+          overlap (static_cast<size_t> (channels * blockSize)),
+          outputBlock (static_cast<size_t> (channels * blockSize))
+    {
+        for (int channel = 0; channel < channels; ++channel)
+            for (int partition = 0; partition < partitionCount; ++partition)
+            {
+                std::fill (fftInput.begin(), fftInput.end(), juce::dsp::Complex<float> {});
+                const auto start = partition * blockSize;
+                const auto count = juce::jmax (0, juce::jmin (blockSize, kernel.getNumSamples() - start));
+                const auto sourceChannel = juce::jmin (channel, kernel.getNumChannels() - 1);
+                for (int sample = 0; sample < count; ++sample)
+                    fftInput[static_cast<size_t> (sample)] = { kernel.getSample (sourceChannel, start + sample), 0.0f };
+                fft.perform (fftInput.data(), fftOutput.data(), false);
+                auto* destination = impulseSpectra.data()
+                    + static_cast<size_t> (channel * partitionCount + partition) * static_cast<size_t> (bins);
+                std::copy_n (fftOutput.data(), bins, destination);
+            }
+    }
+
+    void process (juce::AudioBuffer<float>& buffer, int offset, int numSamples) noexcept
+    {
+        for (int sample = 0; sample < numSamples; ++sample, ++absoluteSample)
+        {
+            if (nextChunk < activeChunks)
+            {
+                const auto chunkOffset = static_cast<std::uint64_t> (
+                    static_cast<std::int64_t> (nextChunk) * blockSize / activeChunks);
+                if (absoluteSample == blockStart + chunkOffset)
+                    accumulateChunk (nextChunk++);
+            }
+
+            for (int channel = 0; channel < channels; ++channel)
+            {
+                const auto value = buffer.getSample (channel, offset + sample);
+                inputBlock[static_cast<size_t> (channel * blockSize + inputPosition)] = value;
+                float output = 0.0f;
+                if (absoluteSample >= outputStart
+                    && absoluteSample < outputStart + static_cast<std::uint64_t> (blockSize))
+                    output = outputBlock[static_cast<size_t> (channel * blockSize
+                        + static_cast<int> (absoluteSample - outputStart))];
+                buffer.setSample (channel, offset + sample, output);
+            }
+
+            if (++inputPosition == blockSize)
+            {
+                inputPosition = 0;
+                historyWrite = (historyWrite + 1) % partitionCount;
+                for (int channel = 0; channel < channels; ++channel)
+                {
+                    std::fill (fftInput.begin(), fftInput.end(), juce::dsp::Complex<float> {});
+                    for (int i = 0; i < blockSize; ++i)
+                        fftInput[static_cast<size_t> (i)] = {
+                            inputBlock[static_cast<size_t> (channel * blockSize + i)], 0.0f };
+                    fft.perform (fftInput.data(), fftOutput.data(), false);
+                    auto* history = inputSpectra.data()
+                        + static_cast<size_t> (channel * partitionCount + historyWrite) * static_cast<size_t> (bins);
+                    std::copy_n (fftOutput.data(), bins, history);
+                    auto* sum = accumulator.data() + static_cast<size_t> (channel) * static_cast<size_t> (bins);
+                    const auto* firstPartition = impulseSpectra.data()
+                        + static_cast<size_t> (channel * partitionCount) * static_cast<size_t> (bins);
+                    for (int bin = 0; bin < bins; ++bin)
+                        sum[bin] += history[bin] * firstPartition[bin];
+                }
+                finishBlock();
+                std::fill (accumulator.begin(), accumulator.end(), juce::dsp::Complex<float> {});
+                blockStart = absoluteSample + 1;
+                nextChunk = 0;
+            }
+        }
+    }
+
+private:
+    void accumulateChunk (int chunk) noexcept
+    {
+        const auto base = olderPartitionCount / activeChunks;
+        const auto extra = olderPartitionCount % activeChunks;
+        const auto firstPartition = 1 + chunk * base + juce::jmin (chunk, extra);
+        const auto count = base + (chunk < extra ? 1 : 0);
+        for (int partition = firstPartition; partition < firstPartition + count; ++partition)
+            for (int channel = 0; channel < channels; ++channel)
+            {
+                auto historyIndex = historyWrite - (partition - 1);
+                if (historyIndex < 0)
+                    historyIndex += partitionCount;
+                const auto* history = inputSpectra.data()
+                    + static_cast<size_t> (channel * partitionCount + historyIndex) * static_cast<size_t> (bins);
+                const auto* impulse = impulseSpectra.data()
+                    + static_cast<size_t> (channel * partitionCount + partition) * static_cast<size_t> (bins);
+                auto* sum = accumulator.data() + static_cast<size_t> (channel) * static_cast<size_t> (bins);
+                for (int bin = 0; bin < bins; ++bin)
+                    sum[bin] += history[bin] * impulse[bin];
+            }
+    }
+
+    void finishBlock() noexcept
+    {
+        for (int channel = 0; channel < channels; ++channel)
+        {
+            std::fill (fftInput.begin(), fftInput.end(), juce::dsp::Complex<float> {});
+            const auto* sum = accumulator.data() + static_cast<size_t> (channel) * static_cast<size_t> (bins);
+            std::copy_n (sum, bins, fftInput.begin());
+            for (int bin = 1; bin < fftSize / 2; ++bin)
+                fftInput[static_cast<size_t> (fftSize - bin)] = std::conj (sum[bin]);
+            fft.perform (fftInput.data(), fftOutput.data(), true);
+            auto* output = outputBlock.data() + static_cast<size_t> (channel * blockSize);
+            auto* savedOverlap = overlap.data() + static_cast<size_t> (channel * blockSize);
+            for (int sample = 0; sample < blockSize; ++sample)
+            {
+                output[sample] = fftOutput[static_cast<size_t> (sample)].real() + savedOverlap[sample];
+                savedOverlap[sample] = fftOutput[static_cast<size_t> (blockSize + sample)].real();
+            }
+        }
+        outputStart = absoluteSample + 1;
+    }
+
+    int channels = 0;
+    int blockSize = 0;
+    int fftSize = 0;
+    int partitionCount = 0;
+    int olderPartitionCount = 0;
+    int activeChunks = 0;
+    int bins = 0;
+    int fftOrder = 0;
+    juce::dsp::FFT fft;
+    std::vector<juce::dsp::Complex<float>> impulseSpectra, inputSpectra;
+    std::vector<juce::dsp::Complex<float>> fftInput, fftOutput, accumulator;
+    std::vector<float> inputBlock, overlap, outputBlock;
+    int inputPosition = 0;
+    int historyWrite = 0;
+    int nextChunk = 0;
+    std::uint64_t absoluteSample = 0;
+    std::uint64_t blockStart = 0;
+    std::uint64_t outputStart = std::numeric_limits<std::uint64_t>::max();
+};
+
 int staticBlockSizeFromChoice (float choice) noexcept
 {
     const auto index = juce::jlimit (0, static_cast<int> (staticBlockSizes.size()) - 1,
@@ -346,6 +498,7 @@ struct PkConvAudioProcessor::InstallPayload
     std::shared_ptr<const juce::AudioBuffer<float>> auditionSamples;
     KernelDisplayData decodedFileDisplay;
     std::unique_ptr<juce::dsp::Convolution> engine;
+    std::unique_ptr<SlicedUniformConvolver> slicedUniformEngine;
     std::array<std::unique_ptr<juce::dsp::Convolution>, 5> sectionEngines;
     std::unique_ptr<SlicedTailConvolver> slicedTailEngine;
     std::array<juce::AudioBuffer<float>, 5> sectionBuffers;
@@ -631,6 +784,14 @@ private:
         payload.staticLatencySamples = nonUniform ? 0 : payload.staticBlockSize;
         if (! nonUniform)
         {
+            if (payload.staticBlockSize >= 512)
+            {
+                payload.slicedUniformEngine = std::make_unique<SlicedUniformConvolver> (
+                    owner.activeChannels, payload.staticBlockSize, payload.samples);
+                payload.samples.setSize (0, 0);
+                return true;
+            }
+
             payload.engine = std::make_unique<juce::dsp::Convolution> (
                 juce::dsp::Convolution::Latency { payload.staticBlockSize }, owner.convolutionQueue);
             payload.engine->loadImpulseResponse (std::move (payload.samples), sampleRate,
@@ -702,7 +863,7 @@ private:
 
     bool warmStaticPayload (InstallPayload& payload, int kernelFrames)
     {
-        if (! payload.nonUniformStatic)
+        if (! payload.nonUniformStatic && payload.slicedUniformEngine == nullptr)
             return warmEngine (*payload.engine, payload.stage, kernelFrames, payload.historyEndSample);
 
         const auto stage = static_cast<size_t> (payload.stage);
@@ -1510,6 +1671,8 @@ bool PkConvAudioProcessor::payloadHasConvolver (const InstallPayload* payload) c
         return false;
     if (payload->engine != nullptr)
         return true;
+    if (payload->slicedUniformEngine != nullptr)
+        return true;
     if (payload->slicedTailEngine != nullptr)
         return true;
     for (const auto& engine : payload->sectionEngines)
@@ -1523,7 +1686,9 @@ void PkConvAudioProcessor::processPayload (InstallPayload& payload, juce::AudioB
 {
     if (payload.sectionCount == 0)
     {
-        if (payload.engine != nullptr)
+        if (payload.slicedUniformEngine != nullptr)
+            payload.slicedUniformEngine->process (buffer, offset, numSamples);
+        else if (payload.engine != nullptr)
         {
             auto block = juce::dsp::AudioBlock<float> (buffer)
                 .getSubBlock (static_cast<size_t> (offset), static_cast<size_t> (numSamples))
@@ -1588,6 +1753,74 @@ void PkConvAudioProcessor::retirePayloadFromAudioThread (int stage, InstallPaylo
     if (! slot.compare_exchange_strong (expected, payload, std::memory_order_release,
                                         std::memory_order_relaxed))
         deferredRetirement[static_cast<size_t> (stage)] = payload;
+}
+
+void PkConvAudioProcessor::renderAuditionBlock (juce::AudioBuffer<float>& buffer, int offset,
+                                                int numSamples, int channels) noexcept
+{
+    if (auditionStage < 0)
+        return;
+
+    const auto renderStage = auditionStage;
+    auto* payload = activeEngines[static_cast<size_t> (renderStage)];
+    if (payload == nullptr || payload->auditionSamples == nullptr
+        || payload->auditionSamples->getNumSamples() <= 0)
+        return;
+
+    const auto& audition = *payload->auditionSamples;
+    const auto total = audition.getNumSamples();
+    const auto count = audition.getNumChannels();
+    auto position = auditionHead[static_cast<size_t> (renderStage)].load (std::memory_order_relaxed)
+        * currentSampleRate;
+    const auto home = auditionHome[static_cast<size_t> (renderStage)].load (std::memory_order_relaxed);
+    for (int sample = 0; sample < numSamples; ++sample)
+    {
+        if (position >= total)
+        {
+            position = total;
+            auditionRequested[static_cast<size_t> (renderStage)].store (false, std::memory_order_release);
+            auditionStage = -1;
+            break;
+        }
+        const auto frame = static_cast<int> (position);
+        const auto next = juce::jmin (total - 1, frame + 1);
+        const auto fraction = static_cast<float> (position - frame);
+        const auto fadeIn = juce::jmin (1.0f, static_cast<float> ((position - home * currentSampleRate) / 128.0));
+        const auto fadeOut = juce::jmin (1.0f, static_cast<float> ((total - position) / 128.0));
+        auto gain = juce::jlimit (0.0f, 1.0f, juce::jmin (fadeIn, fadeOut));
+        auto fadeCompleted = false;
+        if (auditionFadeOutRemaining > 0)
+        {
+            gain *= static_cast<float> (auditionFadeOutRemaining) / 128.0f;
+            --auditionFadeOutRemaining;
+            if (auditionFadeOutRemaining == 0)
+            {
+                fadeCompleted = true;
+                auditionStage = auditionPendingStage;
+                auditionPendingStage = -1;
+                if (auditionStage >= 0)
+                {
+                    const auto nextStage = static_cast<size_t> (auditionStage);
+                    auditionHead[nextStage].store (auditionHome[nextStage].load (std::memory_order_acquire),
+                                                   std::memory_order_release);
+                }
+            }
+        }
+        const auto left0 = audition.getSample (0, frame);
+        const auto left1 = audition.getSample (0, next);
+        const auto left = (left0 + fraction * (left1 - left0)) * gain;
+        const auto right0 = count > 1 ? audition.getSample (1, frame) : left0;
+        const auto right1 = count > 1 ? audition.getSample (1, next) : left1;
+        const auto right = (right0 + fraction * (right1 - right0)) * gain;
+        buffer.setSample (0, offset + sample, left);
+        if (channels > 1)
+            buffer.setSample (1, offset + sample, right);
+        position += 1.0;
+        if (fadeCompleted)
+            break;
+    }
+    auditionHead[static_cast<size_t> (renderStage)].store (position / currentSampleRate,
+                                                           std::memory_order_release);
 }
 
 void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
@@ -1711,7 +1944,11 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     };
     const auto pluginEnabled = parameters.getRawParameterValue ("pluginOn")->load (
         std::memory_order_relaxed) >= 0.5f;
-    if (! pluginEnabled && activeConvolutionLatencyForRouting (routingMode) == 0)
+    auto auditionNeedsProcessing = auditionStage >= 0 || auditionPendingStage >= 0;
+    for (const auto& requested : auditionRequested)
+        auditionNeedsProcessing = auditionNeedsProcessing || requested.load (std::memory_order_acquire);
+    if (! pluginEnabled && activeConvolutionLatencyForRouting (routingMode) == 0
+        && ! auditionNeedsProcessing)
     {
         updateDspLoad (start, samples);
         return;
@@ -1773,6 +2010,7 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             for (int channel = 0; channel < channels; ++channel)
                 buffer.copyFrom (channel, offset, dryAlignedBuffer, channel, 0, chunkSize);
             processLimiter (buffer, offset, chunkSize);
+            renderAuditionBlock (buffer, offset, chunkSize, channels);
             continue;
         }
 
@@ -1942,69 +2180,7 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             }
         }
         processLimiter (buffer, offset, chunkSize);
-        if (auditionStage >= 0)
-        {
-            const auto renderStage = auditionStage;
-            auto* payload = activeEngines[static_cast<size_t> (renderStage)];
-            if (payload != nullptr && payload->auditionSamples != nullptr
-                && payload->auditionSamples->getNumSamples() > 0)
-            {
-                const auto& audition = *payload->auditionSamples;
-                const auto total = audition.getNumSamples();
-                const auto count = audition.getNumChannels();
-                auto position = auditionHead[static_cast<size_t> (renderStage)].load (std::memory_order_relaxed)
-                    * currentSampleRate;
-                const auto home = auditionHome[static_cast<size_t> (renderStage)].load (std::memory_order_relaxed);
-                for (int sample = 0; sample < chunkSize; ++sample)
-                {
-                    if (position >= total)
-                    {
-                        position = total;
-                        auditionRequested[static_cast<size_t> (renderStage)].store (false, std::memory_order_release);
-                        auditionStage = -1;
-                        break;
-                    }
-                    const auto frame = static_cast<int> (position);
-                    const auto next = juce::jmin (total - 1, frame + 1);
-                    const auto fraction = static_cast<float> (position - frame);
-                    const auto fadeIn = juce::jmin (1.0f, static_cast<float> ((position - home * currentSampleRate) / 128.0));
-                    const auto fadeOut = juce::jmin (1.0f, static_cast<float> ((total - position) / 128.0));
-                    auto gain = juce::jlimit (0.0f, 1.0f, juce::jmin (fadeIn, fadeOut));
-                    auto fadeCompleted = false;
-                    if (auditionFadeOutRemaining > 0)
-                    {
-                        gain *= static_cast<float> (auditionFadeOutRemaining) / 128.0f;
-                        --auditionFadeOutRemaining;
-                        if (auditionFadeOutRemaining == 0)
-                        {
-                            fadeCompleted = true;
-                            auditionStage = auditionPendingStage;
-                            auditionPendingStage = -1;
-                            if (auditionStage >= 0)
-                            {
-                                const auto nextStage = static_cast<size_t> (auditionStage);
-                                auditionHead[nextStage].store (auditionHome[nextStage].load (std::memory_order_acquire),
-                                                               std::memory_order_release);
-                            }
-                        }
-                    }
-                    const auto left0 = audition.getSample (0, frame);
-                    const auto left1 = audition.getSample (0, next);
-                    const auto left = (left0 + fraction * (left1 - left0)) * gain;
-                    const auto right0 = count > 1 ? audition.getSample (1, frame) : left0;
-                    const auto right1 = count > 1 ? audition.getSample (1, next) : left1;
-                    const auto right = (right0 + fraction * (right1 - right0)) * gain;
-                    buffer.setSample (0, offset + sample, left);
-                    if (channels > 1)
-                        buffer.setSample (1, offset + sample, right);
-                    position += 1.0;
-                    if (fadeCompleted)
-                        break;
-                }
-                auditionHead[static_cast<size_t> (renderStage)].store (position / currentSampleRate,
-                                                                         std::memory_order_release);
-            }
-        }
+        renderAuditionBlock (buffer, offset, chunkSize, channels);
     }
 
     processedSampleClock.fetch_add (static_cast<std::uint64_t> (samples), std::memory_order_release);
