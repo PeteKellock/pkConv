@@ -3,6 +3,7 @@
 #include "PluginProcessor.h"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace PkConvEditorUI
@@ -27,8 +28,12 @@ class PkConvLookAndFeel final : public juce::LookAndFeel_V4
 public:
     PkConvLookAndFeel();
     juce::Font getTextButtonFont (juce::TextButton&, int buttonHeight) override;
+    juce::Font getComboBoxFont (juce::ComboBox&) override;
     void drawButtonBackground (juce::Graphics&, juce::Button&, const juce::Colour&,
                                bool highlighted, bool down) override;
+    void drawComboBox (juce::Graphics&, int width, int height, bool isButtonDown,
+                       int buttonX, int buttonY, int buttonW, int buttonH,
+                       juce::ComboBox&) override;
     void drawGroupComponentOutline (juce::Graphics&, int width, int height,
                                    const juce::String&, const juce::Justification&,
                                    juce::GroupComponent&) override;
@@ -48,6 +53,22 @@ public:
 
 private:
     bool playing = false;
+};
+
+class KernelDropGroup final : public juce::GroupComponent,
+                              public juce::FileDragAndDropTarget
+{
+public:
+    std::function<void (const juce::File&)> onFileDropped;
+    bool isInterestedInFileDrag (const juce::StringArray& files) override;
+    void fileDragEnter (const juce::StringArray& files, int x, int y) override;
+    void fileDragExit (const juce::StringArray& files) override;
+    void filesDropped (const juce::StringArray& files, int x, int y) override;
+    void paint (juce::Graphics& graphics) override;
+    bool isFileDropHighlighted() const noexcept { return fileDropHighlighted; }
+
+private:
+    bool fileDropHighlighted = false;
 };
 
 class KernelWaveform final : public juce::Component
@@ -86,7 +107,7 @@ private:
     void updateStaticProcessingControls();
     void updateBlockSizeEnabledState();
     void updateDynamicValueDisplay (int stage, int control);
-    void updateBlockSizeValueDisplay();
+    void loadKernelFile (int stage, const juce::File& file);
     static juce::ApplicationProperties& getApplicationProperties();
     static juce::File getRememberedKernelFolder();
     static void rememberKernelFolder (const juce::File& folder);
@@ -98,11 +119,10 @@ private:
     juce::Label buildTimestampLabel;
     juce::ToggleButton pluginOnToggle { "Plugin On" };
     juce::Slider wetDrySlider;
-    juce::Slider blockSizeSlider;
+    juce::ComboBox blockSizeSelector;
     juce::Label wetDryLabel;
     juce::Label wetDryValue;
     juce::Label blockSizeLabel;
-    juce::Label blockSizeValue;
     juce::Label dspLoadLabel;
     juce::Label configurationLabel;
     juce::Label blockProcessingLabel;
@@ -112,8 +132,8 @@ private:
                                                      juce::TextButton { "Parallel" } };
     juce::AudioProcessorValueTreeState::ButtonAttachment pluginOnAttachment;
     juce::AudioProcessorValueTreeState::SliderAttachment wetDryAttachment;
-    juce::AudioProcessorValueTreeState::SliderAttachment blockSizeAttachment;
-    std::array<juce::GroupComponent, 2> stageGroups;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> blockSizeAttachment;
+    std::array<KernelDropGroup, 2> stageGroups;
     std::array<juce::TextButton, 2> loadButtons { juce::TextButton { "Load Kernel" },
                                                   juce::TextButton { "Load Kernel" } };
     std::array<juce::TextButton, 2> clearButtons { juce::TextButton { "Clear Kernel" },

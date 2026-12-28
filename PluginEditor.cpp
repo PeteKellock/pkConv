@@ -173,6 +173,11 @@ juce::Font PkConvLookAndFeel::getTextButtonFont (juce::TextButton&, int buttonHe
     return uiFont (19.0f);
 }
 
+juce::Font PkConvLookAndFeel::getComboBoxFont (juce::ComboBox&)
+{
+    return uiFont (19.0f);
+}
+
 void PkConvLookAndFeel::drawButtonBackground (juce::Graphics& g, juce::Button& button,
                                                const juce::Colour& background,
                                                bool highlighted, bool down)
@@ -188,6 +193,79 @@ void PkConvLookAndFeel::drawButtonBackground (juce::Graphics& g, juce::Button& b
     g.setColour (juce::Colour (0xff686c71).withMultipliedAlpha (
         button.isEnabled() ? 1.0f : 0.45f));
     g.drawRoundedRectangle (bounds, ui (7.0f), ui (1.0f));
+}
+
+void PkConvLookAndFeel::drawComboBox (juce::Graphics& g, int width, int height,
+                                      bool isButtonDown, int buttonX, int buttonY,
+                                      int buttonW, int buttonH, juce::ComboBox& box)
+{
+    juce::ignoreUnused (buttonX, buttonY, buttonW, buttonH);
+    auto colour = box.findColour (juce::ComboBox::backgroundColourId);
+    if (isButtonDown)
+        colour = colour.brighter (0.12f);
+    if (! box.isEnabled())
+        colour = colour.withMultipliedAlpha (0.55f);
+    const auto bounds = juce::Rectangle<float> (0.0f, 0.0f, (float) width, (float) height)
+                            .reduced (ui (1.0f));
+    g.setColour (colour);
+    g.fillRoundedRectangle (bounds, ui (7.0f));
+    g.setColour (box.findColour (juce::ComboBox::outlineColourId)
+                     .withMultipliedAlpha (box.isEnabled() ? 1.0f : 0.5f));
+    g.drawRoundedRectangle (bounds, ui (7.0f), ui (1.0f));
+    g.setColour (box.findColour (juce::ComboBox::arrowColourId)
+                     .withMultipliedAlpha (box.isEnabled() ? 1.0f : 0.5f));
+    const auto arrowCentreX = (float) width - ui (12.0f);
+    const auto arrowCentreY = (float) height * 0.5f;
+    juce::Path arrow;
+    arrow.startNewSubPath (arrowCentreX - ui (4.0f), arrowCentreY - ui (2.0f));
+    arrow.lineTo (arrowCentreX + ui (4.0f), arrowCentreY - ui (2.0f));
+    arrow.lineTo (arrowCentreX, arrowCentreY + ui (2.5f));
+    arrow.closeSubPath();
+    g.fillPath (arrow);
+}
+
+bool KernelDropGroup::isInterestedInFileDrag (const juce::StringArray& files)
+{
+    return files.size() == 1;
+}
+
+void KernelDropGroup::fileDragEnter (const juce::StringArray& files, int x, int y)
+{
+    juce::ignoreUnused (x, y);
+    const auto validFile = files.size() == 1 ? juce::File (files[0]) : juce::File();
+    fileDropHighlighted = validFile.existsAsFile()
+        && PkConvAudioProcessor::isSupportedKernelFileExtension (validFile);
+    repaint();
+}
+
+void KernelDropGroup::fileDragExit (const juce::StringArray& files)
+{
+    juce::ignoreUnused (files);
+    fileDropHighlighted = false;
+    repaint();
+}
+
+void KernelDropGroup::filesDropped (const juce::StringArray& files, int x, int y)
+{
+    juce::ignoreUnused (x, y);
+    fileDropHighlighted = false;
+    repaint();
+    if (files.size() != 1)
+        return;
+    const juce::File file (files[0]);
+    if (file.existsAsFile() && onFileDropped != nullptr)
+        onFileDropped (file);
+}
+
+void KernelDropGroup::paint (juce::Graphics& g)
+{
+    juce::GroupComponent::paint (g);
+    if (fileDropHighlighted)
+    {
+        g.setColour (accentColour.withAlpha (0.68f));
+        g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (ui (2.0f)),
+                                ui (8.0f), ui (2.0f));
+    }
 }
 
 void PkConvLookAndFeel::drawGroupComponentOutline (juce::Graphics& g, int width, int height,
@@ -555,8 +633,7 @@ void KernelWaveform::paint (juce::Graphics& g)
 PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& processorIn)
     : AudioProcessorEditor (&processorIn), audioProcessor (processorIn),
       pluginOnAttachment (audioProcessor.parameters, "pluginOn", pluginOnToggle),
-      wetDryAttachment (audioProcessor.parameters, "wetDry", wetDrySlider),
-      blockSizeAttachment (audioProcessor.parameters, "blockSize", blockSizeSlider)
+      wetDryAttachment (audioProcessor.parameters, "wetDry", wetDrySlider)
 {
     setLookAndFeel (&lookAndFeel);
     setOpaque (true);
@@ -628,24 +705,18 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
     configureLabel (blockSizeLabel, "Block Size", 18.0f);
     blockSizeLabel.setName ("blockSizeLabel");
     blockSizeLabel.setTooltip (blockSizeTooltip);
-    configureLabel (blockSizeValue, "256", 17.0f);
-    blockSizeValue.setName ("blockSizeValue");
-    blockSizeValue.setJustificationType (juce::Justification::centredRight);
-    blockSizeValue.setTooltip (blockSizeTooltip);
+    blockSizeSelector.setName ("blockSize");
+    blockSizeSelector.addItemList (
+        juce::StringArray { "64", "128", "256", "512", "1K", "2K", "4K", "8K", "16K" }, 1);
+    blockSizeSelector.setTooltip (blockSizeTooltip);
+    blockSizeSelector.setColour (juce::ComboBox::backgroundColourId, juce::Colour (0xff51555a));
+    blockSizeSelector.setColour (juce::ComboBox::outlineColourId, juce::Colour (0xff686c71));
+    blockSizeSelector.setColour (juce::ComboBox::textColourId, primaryTextColour);
+    blockSizeSelector.setColour (juce::ComboBox::arrowColourId, primaryTextColour);
     addAndMakeVisible (blockSizeLabel);
-    addAndMakeVisible (blockSizeValue);
-    blockSizeSlider.setName ("blockSize");
-    blockSizeSlider.setSliderStyle (juce::Slider::LinearHorizontal);
-    blockSizeSlider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-    blockSizeSlider.setRange (0.0, 8.0, 1.0);
-    blockSizeSlider.setColour (juce::Slider::trackColourId, accentColour);
-    blockSizeSlider.setColour (juce::Slider::backgroundColourId, inactiveTrackColour);
-    blockSizeSlider.setColour (juce::Slider::thumbColourId, juce::Colour (0xffe1e4e8));
-    blockSizeSlider.setChangeNotificationOnlyOnRelease (true);
-    blockSizeSlider.setTooltip (blockSizeTooltip);
-    blockSizeSlider.onValueChange = [this] { updateBlockSizeValueDisplay(); };
-    addAndMakeVisible (blockSizeSlider);
-    updateBlockSizeValueDisplay();
+    addAndMakeVisible (blockSizeSelector);
+    blockSizeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (
+        audioProcessor.parameters, "blockSize", blockSizeSelector);
     updateBlockSizeEnabledState();
 
     for (int stage = 0; stage < 2; ++stage)
@@ -653,21 +724,25 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
         auto i = static_cast<size_t> (stage);
         stageGroups[i].setText ("Convolution " + juce::String (stage + 1));
         stageGroups[i].setName ("stageGroup" + juce::String (stage + 1));
+        stageGroups[i].onFileDropped = [this, stage] (const juce::File& file)
+        {
+            loadKernelFile (stage, file);
+        };
         addAndMakeVisible (stageGroups[i]);
         loadButtons[i].setName ("loadKernel" + juce::String (stage + 1));
         clearButtons[i].setName ("clearKernel" + juce::String (stage + 1));
         loadButtons[i].onClick = [this, stage] { showKernelChooser (stage); };
         clearButtons[i].onClick = [this, stage] { audioProcessor.clearKernel (stage); };
-        addAndMakeVisible (loadButtons[i]);
-        addAndMakeVisible (clearButtons[i]);
+        stageGroups[i].addAndMakeVisible (loadButtons[i]);
+        stageGroups[i].addAndMakeVisible (clearButtons[i]);
         configureLabel (filenameLabels[i], "", 18.0f, secondaryTextColour);
         filenameLabels[i].setName ("kernelFilename" + juce::String (stage + 1));
-        addAndMakeVisible (filenameLabels[i]);
+        stageGroups[i].addAndMakeVisible (filenameLabels[i]);
         waveforms[i] = std::make_unique<KernelWaveform> ("Kernel " + juce::String (stage + 1), stage, audioProcessor);
-        addAndMakeVisible (*waveforms[i]);
+        stageGroups[i].addAndMakeVisible (*waveforms[i]);
 
         configureLabel (convolutionTypeLabels[i], "Convolution Type", 20.0f);
-        addAndMakeVisible (convolutionTypeLabels[i]);
+        stageGroups[i].addAndMakeVisible (convolutionTypeLabels[i]);
 
         const std::array<juce::String, 2> modeNames { "Static", "Dynamic" };
         const std::array<juce::String, 2> movementNames { "Linear", "Random" };
@@ -693,7 +768,7 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
                     parameter->setValueNotifyingHost (parameter->convertTo0to1 (static_cast<float> (option)));
                 updateDynamicControls (stage);
             };
-            addAndMakeVisible (modeButton);
+            stageGroups[i].addAndMakeVisible (modeButton);
 
             auto& movementButton = movementButtons[i][static_cast<size_t> (option)];
             movementButton.setButtonText (movementNames[static_cast<size_t> (option)]);
@@ -708,11 +783,11 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
                 if (auto* parameter = audioProcessor.parameters.getParameter (id))
                     parameter->setValueNotifyingHost (parameter->convertTo0to1 (static_cast<float> (option)));
             };
-            addAndMakeVisible (movementButton);
+            stageGroups[i].addAndMakeVisible (movementButton);
         }
 
         configureLabel (movementLabels[i], "Movement", 18.0f, primaryTextColour, true);
-        addAndMakeVisible (movementLabels[i]);
+        stageGroups[i].addAndMakeVisible (movementLabels[i]);
 
         const std::array<juce::String, 3> sliderNames { "Window size", "Speed", "Pitch" };
         for (int control = 0; control < 3; ++control)
@@ -720,14 +795,14 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
             auto& label = dynamicSliderLabels[i][static_cast<size_t> (control)];
             configureLabel (label, sliderNames[static_cast<size_t> (control)], 18.0f);
             label.setName (sliderNames[static_cast<size_t> (control)] + juce::String (stage + 1));
-            addAndMakeVisible (label);
+            stageGroups[i].addAndMakeVisible (label);
 
             auto& value = dynamicValueLabels[i][static_cast<size_t> (control)];
             configureLabel (value, "", 17.0f);
             value.setName ("dynamicValue" + juce::String (stage + 1)
                            + juce::String (control + 1));
             value.setJustificationType (juce::Justification::centredRight);
-            addAndMakeVisible (value);
+            stageGroups[i].addAndMakeVisible (value);
 
             auto& slider = dynamicSliders[i][static_cast<size_t> (control)];
             slider.setSliderStyle (juce::Slider::LinearHorizontal);
@@ -763,7 +838,7 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
                 }
                 updateDynamicValueDisplay (stage, control);
             };
-            addAndMakeVisible (slider);
+            stageGroups[i].addAndMakeVisible (slider);
             updateDynamicValueDisplay (stage, control);
         }
         updateDynamicControls (stage);
@@ -844,26 +919,27 @@ void PkConvAudioProcessorEditor::resized()
         auto stageBounds = bounds.removeFromLeft (stageWidth);
         if (stage == 0)
             bounds.removeFromLeft (gap);
-        stageGroups[static_cast<size_t> (stage)].setBounds (stageBounds);
-        auto inner = stageBounds.reduced (ui (14), ui (28));
+        const auto index = static_cast<size_t> (stage);
+        auto& stageGroup = stageGroups[index];
+        stageGroup.setBounds (stageBounds);
+        auto inner = stageGroup.getLocalBounds().reduced (ui (14), ui (28));
         auto buttonRow = inner.removeFromTop (ui (34));
-        loadButtons[static_cast<size_t> (stage)].setBounds (buttonRow.removeFromLeft (ui (130)));
+        loadButtons[index].setBounds (buttonRow.removeFromLeft (ui (130)));
         buttonRow.removeFromLeft (ui (8));
-        clearButtons[static_cast<size_t> (stage)].setBounds (buttonRow.removeFromRight (ui (120)));
+        clearButtons[index].setBounds (buttonRow.removeFromRight (ui (120)));
         buttonRow.removeFromRight (ui (8));
-        filenameLabels[static_cast<size_t> (stage)].setBounds (buttonRow.reduced (0, ui (5)));
+        filenameLabels[index].setBounds (buttonRow.reduced (0, ui (5)));
 
         inner.removeFromTop (ui (6));
         auto controls = inner.removeFromBottom (ui (182));
         controls.setHeight (ui (198));
         inner.removeFromBottom (ui (6));
-        waveforms[static_cast<size_t> (stage)]->setBounds (inner);
+        waveforms[index]->setBounds (inner);
 
         auto selectorRow = controls.removeFromTop (ui (36));
         constexpr int selectorLabelGap = 9;
         const auto selectorRightInset = ui (12);
         const auto selectorCentreGap = ui (20);
-        const auto index = static_cast<size_t> (stage);
         auto& convolutionLabel = convolutionTypeLabels[index];
         auto& movementLabel = movementLabels[index];
         const auto convolutionLabelWidth = juce::roundToInt (
@@ -907,20 +983,7 @@ void PkConvAudioProcessorEditor::resized()
         const auto valueWidth = ui (72);
         const auto valueRightInset = ui (12);
         const auto valueX = controls.getRight() - valueRightInset - valueWidth;
-        if (stage == 0)
-        {
-            auto row = controls.removeFromTop (sliderRowHeight);
-            blockSizeLabel.setBounds (labelX, row.getY(), longestLabelWidth, row.getHeight());
-            blockSizeValue.setBounds (valueX, row.getY(), valueWidth, row.getHeight());
-            const auto trackX = labelX + longestLabelWidth + 2;
-            const auto trackRight = valueX - 1 + ui (20);
-            blockSizeSlider.setBounds (trackX, row.getY(),
-                                       juce::jmax (1, trackRight - trackX), row.getHeight());
-        }
-        else
-        {
-            controls.removeFromTop (sliderRowHeight);
-        }
+        controls.removeFromTop (sliderRowHeight);
         controls.removeFromTop (sliderGap);
         for (int control = 0; control < 3; ++control)
         {
@@ -949,6 +1012,9 @@ void PkConvAudioProcessorEditor::resized()
         configurationLabel.getFont(), configurationLabel.getText()));
     const auto blockProcessingWidth = juce::roundToInt (juce::GlyphArrangement::getStringWidth (
         blockProcessingLabel.getFont(), blockProcessingLabel.getText()));
+    const auto blockSizeLabelWidth = juce::roundToInt (juce::GlyphArrangement::getStringWidth (
+        blockSizeLabel.getFont(), blockSizeLabel.getText()));
+    const auto blockSizeComboWidth = ui (100);
     const auto buttonTextPadding = ui (18);
     const auto nonUniformWidth = juce::roundToInt (juce::GlyphArrangement::getStringWidth (
         uiFont (19.0f), staticProcessingButtons[1].getButtonText()));
@@ -956,10 +1022,16 @@ void PkConvAudioProcessorEditor::resized()
     const auto staticButtonsWidth = staticButtonWidth * 2;
     constexpr int labelButtonGap = 6;
     constexpr int desiredGroupGap = 32;
+    constexpr int desiredBlockSizeGroupGap = 16;
     const auto fixedWidth = dspWidth + configurationWidth + labelButtonGap + routeButtonWidth * 2
-        + blockProcessingWidth + labelButtonGap + staticButtonsWidth;
-    const auto groupGap = juce::jmax (0, juce::jmin (desiredGroupGap,
-        (dspRow.getWidth() - fixedWidth) / 2));
+        + blockProcessingWidth + labelButtonGap + staticButtonsWidth + blockSizeLabelWidth
+        + labelButtonGap + blockSizeComboWidth;
+    const auto availableGapWidth = juce::jmax (0, dspRow.getWidth() - fixedWidth);
+    const auto gapScale = juce::jmin (1.0f, static_cast<float> (availableGapWidth)
+        / static_cast<float> (2 * desiredGroupGap + desiredBlockSizeGroupGap));
+    const auto groupGap = juce::roundToInt (static_cast<float> (desiredGroupGap) * gapScale);
+    const auto blockSizeGroupGap = juce::roundToInt (
+        static_cast<float> (desiredBlockSizeGroupGap) * gapScale);
     dspLoadLabel.setBounds (dspRow.getX(), controlY, dspWidth, routeButtonHeight);
     configurationLabel.setBounds (dspLoadLabel.getRight() + groupGap, controlY,
                                   configurationWidth, routeButtonHeight);
@@ -973,6 +1045,10 @@ void PkConvAudioProcessorEditor::resized()
         staticProcessingButtons[static_cast<size_t> (option)].setBounds (
             blockProcessingLabel.getRight() + labelButtonGap + option * staticButtonWidth,
             controlY, staticButtonWidth, routeButtonHeight);
+    blockSizeLabel.setBounds (staticProcessingButtons[1].getRight() + blockSizeGroupGap,
+                              controlY, blockSizeLabelWidth, routeButtonHeight);
+    blockSizeSelector.setBounds (blockSizeLabel.getRight() + labelButtonGap,
+                                 controlY, blockSizeComboWidth, routeButtonHeight);
 }
 
 juce::ApplicationProperties& PkConvAudioProcessorEditor::getApplicationProperties()
@@ -1012,7 +1088,7 @@ void PkConvAudioProcessorEditor::showKernelChooser (int stage)
     const auto safeThis = juce::Component::SafePointer<PkConvAudioProcessorEditor> (this);
     fileChoosers[static_cast<size_t> (stage)] = std::make_unique<juce::FileChooser> (
         "Load Kernel " + juce::String (stage + 1), getRememberedKernelFolder(),
-        "*.wav;*.aif;*.aiff", true);
+        "*.wav;*.aif;*.aiff;*.mp3;*.m4a;*.mp4", true);
     fileChoosers[static_cast<size_t> (stage)]->launchAsync (
         juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
         [safeThis, stage] (const juce::FileChooser& chooser)
@@ -1021,11 +1097,16 @@ void PkConvAudioProcessorEditor::showKernelChooser (int stage)
                 return;
             const auto file = chooser.getResult();
             if (file.existsAsFile())
-            {
-                rememberKernelFolder (file.getParentDirectory());
-                safeThis->audioProcessor.loadKernelFile (stage, file);
-            }
+                safeThis->loadKernelFile (stage, file);
         });
+}
+
+void PkConvAudioProcessorEditor::loadKernelFile (int stage, const juce::File& file)
+{
+    if (stage < 0 || stage >= 2 || ! file.existsAsFile())
+        return;
+    rememberKernelFolder (file.getParentDirectory());
+    audioProcessor.loadKernelFile (stage, file);
 }
 
 void PkConvAudioProcessorEditor::updateStageDisplay (int stage)
@@ -1096,15 +1177,16 @@ void PkConvAudioProcessorEditor::updateBlockSizeEnabledState()
     const auto* value = audioProcessor.parameters.getRawParameterValue ("staticProcessing");
     const auto isUniform = value == nullptr || juce::roundToInt (value->load()) == 0;
     const auto alpha = isUniform ? 1.0f : 0.48f;
-    blockSizeSlider.setEnabled (isUniform);
-    blockSizeSlider.setColour (juce::Slider::trackColourId, accentColour.withMultipliedAlpha (alpha));
-    blockSizeSlider.setColour (juce::Slider::backgroundColourId,
-                               inactiveTrackColour.withMultipliedAlpha (alpha));
-    blockSizeSlider.setColour (juce::Slider::thumbColourId,
-                               juce::Colour (0xffe1e4e8).withMultipliedAlpha (alpha));
+    blockSizeSelector.setEnabled (isUniform);
+    blockSizeSelector.setColour (juce::ComboBox::backgroundColourId,
+                                 juce::Colour (0xff51555a).withMultipliedAlpha (alpha));
+    blockSizeSelector.setColour (juce::ComboBox::outlineColourId,
+                                 juce::Colour (0xff686c71).withMultipliedAlpha (alpha));
+    blockSizeSelector.setColour (juce::ComboBox::textColourId,
+                                 primaryTextColour.withMultipliedAlpha (alpha));
+    blockSizeSelector.setColour (juce::ComboBox::arrowColourId,
+                                 primaryTextColour.withMultipliedAlpha (alpha));
     blockSizeLabel.setColour (juce::Label::textColourId,
-                              primaryTextColour.withMultipliedAlpha (alpha));
-    blockSizeValue.setColour (juce::Label::textColourId,
                               primaryTextColour.withMultipliedAlpha (alpha));
 }
 
@@ -1126,18 +1208,12 @@ void PkConvAudioProcessorEditor::updateDynamicValueDisplay (int stage, int contr
         text, juce::dontSendNotification);
 }
 
-void PkConvAudioProcessorEditor::updateBlockSizeValueDisplay()
-{
-    static const juce::StringArray values { "64", "128", "256", "512", "1K", "2K", "4K", "8K", "16K" };
-    const auto index = juce::jlimit (0, values.size() - 1,
-                                     juce::roundToInt (blockSizeSlider.getValue()));
-    blockSizeValue.setText (values[index], juce::dontSendNotification);
-}
-
 void PkConvAudioProcessorEditor::timerCallback()
 {
     syncingDynamicControls = true;
-    updateBlockSizeValueDisplay();
+    if (const auto* blockSize = audioProcessor.parameters.getRawParameterValue ("blockSize"))
+        blockSizeSelector.setSelectedItemIndex (juce::jlimit (0, 8,
+            juce::roundToInt (blockSize->load())), juce::dontSendNotification);
     for (int stage = 0; stage < 2; ++stage)
     {
         const auto index = static_cast<size_t> (stage);

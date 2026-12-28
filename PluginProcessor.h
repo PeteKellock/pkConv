@@ -61,6 +61,7 @@ public:
     juce::AudioProcessorParameter* getBypassParameter() const override;
 
     void loadKernelFile (int stage, const juce::File& file);
+    static bool isSupportedKernelFileExtension (const juce::File& file);
     void clearKernel (int stage);
     KernelDisplayData getKernelDisplayData (int stage) const;
     void setAuditionHome (int stage, double seconds) noexcept;

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <complex>
 
 namespace
 {
@@ -27,6 +28,187 @@ constexpr float limiterSoftThreshold = 0.85f;
 constexpr double limiterReleaseSeconds = 0.05;
 constexpr double dynamicControlSettleSeconds = 0.04;
 constexpr double maximumDynamicGain = 4.0;
+
+// The last Non-Uniform section has enough time before its output is due to
+// spread its partition products over several audio-sample quanta.
+class SlicedTailConvolver
+{
+public:
+    static constexpr int blockSize = 16384;
+    static constexpr int fftSize = blockSize * 2;
+    static constexpr int fftOrder = 15;
+    static constexpr int chunks = 16;
+    static constexpr int quantum = 64;
+    static constexpr int schedulingLatency = (chunks + 1) * quantum;
+
+    SlicedTailConvolver (int channelCount, const juce::AudioBuffer<float>& kernel)
+        : channels (juce::jlimit (1, 2, channelCount)),
+          partitionCount ((kernel.getNumSamples() + blockSize - 1) / blockSize),
+          bins (fftSize / 2 + 1),
+          fft (fftOrder),
+          impulseSpectra (static_cast<size_t> (channels * partitionCount) * static_cast<size_t> (bins)),
+          inputSpectra (static_cast<size_t> (channels * partitionCount) * static_cast<size_t> (bins)),
+          fftInput (static_cast<size_t> (fftSize)), fftOutput (static_cast<size_t> (fftSize)),
+          accumulator (static_cast<size_t> (channels) * static_cast<size_t> (bins)),
+          inputBlock (static_cast<size_t> (channels * blockSize)),
+          overlap (static_cast<size_t> (channels * blockSize)),
+          outputBlock (static_cast<size_t> (channels * blockSize))
+    {
+        for (int channel = 0; channel < channels; ++channel)
+            for (int partition = 0; partition < partitionCount; ++partition)
+            {
+                std::fill (fftInput.begin(), fftInput.end(), juce::dsp::Complex<float> {});
+                const auto start = partition * blockSize;
+                const auto count = juce::jmax (0, juce::jmin (blockSize, kernel.getNumSamples() - start));
+                for (int sample = 0; sample < count; ++sample)
+                    fftInput[static_cast<size_t> (sample)] = {
+                        kernel.getSample (juce::jmin (channel, kernel.getNumChannels() - 1), start + sample), 0.0f };
+                fft.perform (fftInput.data(), fftOutput.data(), false);
+                auto* destination = impulseSpectra.data()
+                    + (static_cast<size_t> (channel * partitionCount + partition) * static_cast<size_t> (bins));
+                std::copy_n (fftOutput.data(), bins, destination);
+            }
+    }
+
+    void reset() noexcept
+    {
+        std::fill (inputSpectra.begin(), inputSpectra.end(), juce::dsp::Complex<float> {});
+        std::fill (inputBlock.begin(), inputBlock.end(), 0.0f);
+        std::fill (overlap.begin(), overlap.end(), 0.0f);
+        std::fill (outputBlock.begin(), outputBlock.end(), 0.0f);
+        inputPosition = 0;
+        historyWrite = partitionCount - 1;
+        absoluteSample = 0;
+        outputStart = std::numeric_limits<std::uint64_t>::max();
+        pending = false;
+        inverseDue = false;
+        taskSample = 0;
+        nextChunk = 0;
+    }
+
+    void process (juce::AudioBuffer<float>& buffer, int offset, int numSamples) noexcept
+    {
+        for (int sample = 0; sample < numSamples; ++sample, ++absoluteSample)
+        {
+            if (pending && absoluteSample == taskSample)
+            {
+                if (inverseDue)
+                {
+                    finishAccumulation();
+                    pending = false;
+                }
+                else
+                {
+                    accumulateChunk (nextChunk++);
+                    if (nextChunk == chunks)
+                    {
+                        inverseDue = true;
+                        taskSample += quantum;
+                    }
+                    else
+                        taskSample += quantum;
+                }
+            }
+
+            for (int channel = 0; channel < channels; ++channel)
+            {
+                const auto value = buffer.getSample (channel, offset + sample);
+                inputBlock[static_cast<size_t> (channel * blockSize + inputPosition)] = value;
+                float output = 0.0f;
+                if (outputStart != std::numeric_limits<std::uint64_t>::max()
+                    && absoluteSample >= outputStart
+                    && absoluteSample < outputStart + static_cast<std::uint64_t> (blockSize))
+                    output = outputBlock[static_cast<size_t> (channel * blockSize
+                        + static_cast<int> (absoluteSample - outputStart))];
+                buffer.setSample (channel, offset + sample, output);
+            }
+
+            if (++inputPosition == blockSize)
+            {
+                inputPosition = 0;
+                historyWrite = (historyWrite + 1) % partitionCount;
+                for (int channel = 0; channel < channels; ++channel)
+                {
+                    std::fill (fftInput.begin(), fftInput.end(), juce::dsp::Complex<float> {});
+                    for (int i = 0; i < blockSize; ++i)
+                        fftInput[static_cast<size_t> (i)] = {
+                            inputBlock[static_cast<size_t> (channel * blockSize + i)], 0.0f };
+                    fft.perform (fftInput.data(), fftOutput.data(), false);
+                    auto* destination = inputSpectra.data()
+                        + (static_cast<size_t> (channel * partitionCount + historyWrite) * static_cast<size_t> (bins));
+                    std::copy_n (fftOutput.data(), bins, destination);
+                }
+                std::fill (accumulator.begin(), accumulator.end(), juce::dsp::Complex<float> {});
+                pending = true;
+                inverseDue = false;
+                nextChunk = 0;
+                taskSample = absoluteSample + 1 + quantum;
+            }
+        }
+    }
+
+    int getSchedulingLatency() const noexcept { return schedulingLatency; }
+
+private:
+    void accumulateChunk (int chunk) noexcept
+    {
+        const auto base = partitionCount / chunks;
+        const auto extra = partitionCount % chunks;
+        const auto first = chunk * base + juce::jmin (chunk, extra);
+        const auto count = base + (chunk < extra ? 1 : 0);
+        for (int partition = first; partition < first + count; ++partition)
+            for (int channel = 0; channel < channels; ++channel)
+            {
+                auto historyIndex = historyWrite - partition;
+                if (historyIndex < 0)
+                    historyIndex += partitionCount;
+                const auto* x = inputSpectra.data()
+                    + (static_cast<size_t> (channel * partitionCount + historyIndex) * static_cast<size_t> (bins));
+                const auto* h = impulseSpectra.data()
+                    + (static_cast<size_t> (channel * partitionCount + partition) * static_cast<size_t> (bins));
+                auto* sum = accumulator.data() + static_cast<size_t> (channel) * static_cast<size_t> (bins);
+                for (int bin = 0; bin < bins; ++bin)
+                    sum[bin] += x[bin] * h[bin];
+            }
+    }
+
+    void finishAccumulation() noexcept
+    {
+        for (int channel = 0; channel < channels; ++channel)
+        {
+            std::fill (fftInput.begin(), fftInput.end(), juce::dsp::Complex<float> {});
+            const auto* sum = accumulator.data() + static_cast<size_t> (channel) * static_cast<size_t> (bins);
+            std::copy_n (sum, bins, fftInput.begin());
+            for (int bin = 1; bin < fftSize / 2; ++bin)
+                fftInput[static_cast<size_t> (fftSize - bin)] =
+                    std::conj (sum[bin]);
+            fft.perform (fftInput.data(), fftOutput.data(), true);
+            auto* output = outputBlock.data() + static_cast<size_t> (channel * blockSize);
+            auto* savedOverlap = overlap.data() + static_cast<size_t> (channel * blockSize);
+            for (int sample = 0; sample < blockSize; ++sample)
+            {
+                output[sample] = fftOutput[static_cast<size_t> (sample)].real() + savedOverlap[sample];
+                savedOverlap[sample] = fftOutput[static_cast<size_t> (blockSize + sample)].real();
+            }
+        }
+        outputStart = absoluteSample;
+    }
+
+    int channels = 0;
+    int partitionCount = 0;
+    int bins = 0;
+    juce::dsp::FFT fft;
+    std::vector<juce::dsp::Complex<float>> impulseSpectra, inputSpectra;
+    std::vector<juce::dsp::Complex<float>> fftInput, fftOutput, accumulator;
+    std::vector<float> inputBlock, overlap, outputBlock;
+    int inputPosition = 0;
+    int historyWrite = 0;
+    std::uint64_t absoluteSample = 0;
+    std::uint64_t outputStart = std::numeric_limits<std::uint64_t>::max();
+    bool pending = false, inverseDue = false;
+    int nextChunk = 0;
+    std::uint64_t taskSample = 0;
+};
 
 int staticBlockSizeFromChoice (float choice) noexcept
 {
@@ -156,11 +338,6 @@ std::shared_ptr<const PkConvAudioProcessor::WaveformData> makeWaveform (
     return result;
 }
 
-bool acceptedExtension (const juce::File& file)
-{
-    const auto extension = file.getFileExtension().toLowerCase();
-    return extension == ".wav" || extension == ".aif" || extension == ".aiff";
-}
 }
 
 struct PkConvAudioProcessor::InstallPayload
@@ -170,6 +347,7 @@ struct PkConvAudioProcessor::InstallPayload
     KernelDisplayData decodedFileDisplay;
     std::unique_ptr<juce::dsp::Convolution> engine;
     std::array<std::unique_ptr<juce::dsp::Convolution>, 5> sectionEngines;
+    std::unique_ptr<SlicedTailConvolver> slicedTailEngine;
     std::array<juce::AudioBuffer<float>, 5> sectionBuffers;
     juce::AudioBuffer<float> sectionSum;
     std::array<std::vector<std::array<float, 2>>, 5> sectionDelayBuffers;
@@ -319,9 +497,9 @@ private:
     bool decodeFile (const juce::File& file, juce::AudioBuffer<float>& buffer,
                      double& rate, juce::String& error)
     {
-        if (! acceptedExtension (file))
+        if (! PkConvAudioProcessor::isSupportedKernelFileExtension (file))
         {
-            error = "Choose a WAV or AIFF kernel.";
+            error = "Choose a WAV, AIFF, MP3, M4A or MP4 audio kernel.";
             return false;
         }
         if (! file.exists())
@@ -344,7 +522,13 @@ private:
             || reader->lengthInSamples
                    > maximumKernelFloatSamples / static_cast<std::int64_t> (reader->numChannels))
         {
-            error = "The selected file is not a supported mono/stereo WAV or AIFF kernel.";
+            if (file.getFileExtension().equalsIgnoreCase (".mp4")
+                && (reader == nullptr || reader->numChannels < 1))
+                error = "The MP4 file has no readable audio track or uses an unsupported audio codec. "
+                        "The previous kernel was kept.";
+            else
+                error = "The selected file is not a supported mono/stereo audio kernel. "
+                        "The previous kernel was kept.";
             return false;
         }
 
@@ -475,6 +659,20 @@ private:
             auto sectionKernel = juce::AudioBuffer<float> (payload.samples.getNumChannels(), length);
             for (int channel = 0; channel < sectionKernel.getNumChannels(); ++channel)
                 sectionKernel.copyFrom (channel, 0, payload.samples, channel, start, length);
+
+            if (section == nonUniformSectionStarts.size() - 1)
+            {
+                payload.slicedTailEngine = std::make_unique<SlicedTailConvolver> (
+                    owner.activeChannels, sectionKernel);
+                payload.sectionBuffers[index].setSize (owner.activeChannels, owner.maximumBlockSize,
+                                                        false, false, true);
+                payload.sectionDelaySamples[index] = start + payload.staticLatencySamples
+                    - (SlicedTailConvolver::blockSize + payload.slicedTailEngine->getSchedulingLatency());
+                const auto delayLength = payload.sectionDelaySamples[index];
+                if (delayLength > 0)
+                    payload.sectionDelayBuffers[index].assign (static_cast<size_t> (delayLength), { 0.0f, 0.0f });
+                continue;
+            }
 
             auto& engine = payload.sectionEngines[index];
             engine = std::make_unique<juce::dsp::Convolution> (
@@ -914,7 +1112,9 @@ private:
                     updateRestoreClear (std::move (payload), request, error);
                     return;
                 }
-                error = "Kernel load failed: " + request.file.getFullPathName();
+                if (error.isEmpty())
+                    error = "Kernel load failed.";
+                error += "\nFile: " + request.file.getFullPathName();
                 publishError (error);
                 owner.settledKernelRequestVersions[static_cast<size_t> (request.stage)].store (
                     request.requestVersion, std::memory_order_release);
@@ -1136,6 +1336,13 @@ PkConvAudioProcessor::PkConvAudioProcessor()
     kernelWorker = std::make_unique<KernelWorker> (*this);
 }
 
+bool PkConvAudioProcessor::isSupportedKernelFileExtension (const juce::File& file)
+{
+    const auto extension = file.getFileExtension().toLowerCase();
+    return extension == ".wav" || extension == ".aif" || extension == ".aiff"
+        || extension == ".mp3" || extension == ".m4a" || extension == ".mp4";
+}
+
 PkConvAudioProcessor::~PkConvAudioProcessor()
 {
     if (kernelWorker != nullptr)
@@ -1303,6 +1510,8 @@ bool PkConvAudioProcessor::payloadHasConvolver (const InstallPayload* payload) c
         return false;
     if (payload->engine != nullptr)
         return true;
+    if (payload->slicedTailEngine != nullptr)
+        return true;
     for (const auto& engine : payload->sectionEngines)
         if (engine != nullptr)
             return true;
@@ -1330,14 +1539,19 @@ void PkConvAudioProcessor::processPayload (InstallPayload& payload, juce::AudioB
     {
         const auto index = static_cast<size_t> (section);
         auto& sectionBuffer = payload.sectionBuffers[index];
-        auto& engine = payload.sectionEngines[index];
         for (int channel = 0; channel < channels; ++channel)
             sectionBuffer.copyFrom (channel, 0, buffer, channel, offset, numSamples);
-        auto block = juce::dsp::AudioBlock<float> (sectionBuffer)
-            .getSubBlock (0, static_cast<size_t> (numSamples))
-            .getSubsetChannelBlock (0, static_cast<size_t> (channels));
-        const juce::dsp::ProcessContextReplacing<float> context (block);
-        engine->process (context);
+        if (payload.slicedTailEngine != nullptr && index == static_cast<size_t> (payload.sectionCount - 1))
+            payload.slicedTailEngine->process (sectionBuffer, 0, numSamples);
+        else
+        {
+            auto& engine = payload.sectionEngines[index];
+            auto block = juce::dsp::AudioBlock<float> (sectionBuffer)
+                .getSubBlock (0, static_cast<size_t> (numSamples))
+                .getSubsetChannelBlock (0, static_cast<size_t> (channels));
+            const juce::dsp::ProcessContextReplacing<float> context (block);
+            engine->process (context);
+        }
 
         auto& delay = payload.sectionDelayBuffers[index];
         auto& delayIndex = payload.sectionDelayIndices[index];

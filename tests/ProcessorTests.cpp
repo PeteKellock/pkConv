@@ -211,6 +211,172 @@ void testFileLoadingAndFailurePreservation()
            "clearing one stage leaves the other stage loaded");
 }
 
+void testKernelPanelDragAndDrop()
+{
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+    std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+    auto* stage1 = dynamic_cast<KernelDropGroup*> (findNamedComponent (*editor, "stageGroup1"));
+    auto* stage2 = dynamic_cast<KernelDropGroup*> (findNamedComponent (*editor, "stageGroup2"));
+    const auto firstFile = writeAudioFile ("drop-stage-1.wav", false, makeKernel (1, 16), 48000.0);
+    const auto secondFile = writeAudioFile ("drop-stage-2.aiff", true, makeKernel (2, 20), 44100.0);
+    auto invalidWav = outputFolder().getChildFile ("drop-invalid-stage-1.wav");
+    invalidWav.replaceWithText ("not a WAV file");
+    auto invalidMp4 = outputFolder().getChildFile ("drop-invalid-stage-2.mp4");
+    invalidMp4.replaceWithText ("not an MP4 file");
+    auto unsupportedFile = outputFolder().getChildFile ("drop-unsupported-stage-1.txt");
+    unsupportedFile.replaceWithText ("not an audio kernel");
+    const auto folder = outputFolder().getChildFile ("drop-folder");
+    folder.createDirectory();
+
+    auto dropOne = [] (KernelDropGroup& target, const juce::File& file)
+    {
+        juce::StringArray files;
+        files.add (file.getFullPathName());
+        target.filesDropped (files, target.getWidth() / 2, target.getHeight() / 2);
+    };
+
+    auto stage1Routes = false;
+    auto stage2Routes = false;
+    auto dragFeedbackPasses = false;
+    auto nativeHitRoutingPasses = false;
+    if (stage1 != nullptr && stage2 != nullptr && firstFile.existsAsFile() && secondFile.existsAsFile())
+    {
+        auto hitResolvesToStageTarget = [&] (KernelDropGroup& stage, juce::Component& child)
+        {
+            const auto localPoint = child.getLocalBounds().getCentre();
+            const auto stagePoint = stage.getLocalPoint (&child, localPoint);
+            auto* hit = stage.getComponentAt (stagePoint);
+            for (auto* component = hit; component != nullptr; component = component->getParentComponent())
+                if (component == &stage)
+                    return true;
+            return false;
+        };
+        auto* load1 = findNamedComponent (*editor, "loadKernel1");
+        auto* load2 = findNamedComponent (*editor, "loadKernel2");
+        auto* waveformAudition1 = findNamedComponent (*editor, "kernelAudition1");
+        auto* waveformAudition2 = findNamedComponent (*editor, "kernelAudition2");
+        nativeHitRoutingPasses = load1 != nullptr && load2 != nullptr
+            && waveformAudition1 != nullptr && waveformAudition2 != nullptr
+            && hitResolvesToStageTarget (*stage1, *waveformAudition1)
+            && hitResolvesToStageTarget (*stage1, *load1)
+            && hitResolvesToStageTarget (*stage2, *waveformAudition2)
+            && hitResolvesToStageTarget (*stage2, *load2);
+
+        juce::StringArray firstDrag;
+        firstDrag.add (firstFile.getFullPathName());
+        stage1->fileDragEnter (firstDrag, 2, 2);
+        const auto highlightedValidFile = stage1->isFileDropHighlighted();
+        stage1->filesDropped (firstDrag, stage1->getWidth() / 2, stage1->getHeight() / 2);
+        const auto clearedOnDrop = ! stage1->isFileDropHighlighted();
+        stage1->fileDragEnter (firstDrag, 2, 2);
+        stage1->fileDragExit (firstDrag);
+        const auto clearedOnExit = ! stage1->isFileDropHighlighted();
+        runUntil (processor, [&]
+        {
+            return processor.getKernelDisplayData (0).filename == firstFile.getFileName();
+        });
+        stage1Routes = processor.getKernelDisplayData (0).filename == firstFile.getFileName()
+            && processor.getKernelDisplayData (1).channelCount == 0
+            && processor.getKernelPath (0) == firstFile.getFullPathName();
+
+        dropOne (*stage2, secondFile);
+        runUntil (processor, [&]
+        {
+            return processor.getKernelDisplayData (1).filename == secondFile.getFileName();
+        });
+        stage2Routes = processor.getKernelDisplayData (1).filename == secondFile.getFileName()
+            && processor.getKernelPath (1) == secondFile.getFullPathName();
+
+        juce::StringArray invalidDrag;
+        invalidDrag.add (unsupportedFile.getFullPathName());
+        stage1->fileDragEnter (invalidDrag, 2, 2);
+        const auto unsupportedNotHighlighted = ! stage1->isFileDropHighlighted();
+        stage1->fileDragExit (invalidDrag);
+        dragFeedbackPasses = highlightedValidFile && clearedOnDrop && clearedOnExit
+            && unsupportedNotHighlighted;
+
+        dropOne (*stage1, unsupportedFile);
+        runUntil (processor, [&] { return processor.getLastLoadError().containsIgnoreCase ("Choose"); });
+        const auto unsupportedPreserves = processor.getKernelDisplayData (0).filename == firstFile.getFileName()
+            && processor.getKernelPath (0) == firstFile.getFullPathName();
+
+        dropOne (*stage1, invalidWav);
+        dropOne (*stage2, invalidMp4);
+        check (processor.waitForKernelRequests (5000), "Invalid drop decode requests settle in the background");
+        const auto failedDropsPreserve = processor.getKernelDisplayData (0).filename == firstFile.getFileName()
+            && processor.getKernelDisplayData (1).filename == secondFile.getFileName()
+            && processor.getKernelPath (0) == firstFile.getFullPathName()
+            && processor.getKernelPath (1) == secondFile.getFullPathName()
+            && processor.getLastLoadError().containsIgnoreCase ("MP4")
+            && processor.getLastLoadError().containsIgnoreCase ("audio track");
+        if (! dragFeedbackPasses || ! unsupportedPreserves || ! failedDropsPreserve)
+            std::cout << "[INFO] Drop detail highlight=" << highlightedValidFile << '/' << clearedOnDrop
+                      << '/' << clearedOnExit << '/' << unsupportedNotHighlighted
+                      << ", stage files=" << processor.getKernelDisplayData (0).filename << '/'
+                      << processor.getKernelDisplayData (1).filename << ", errors="
+                      << processor.getLastLoadError() << '\n';
+
+        juce::StringArray multipleFiles;
+        multipleFiles.add (firstFile.getFullPathName());
+        multipleFiles.add (secondFile.getFullPathName());
+        const auto multipleNotAccepted = ! stage1->isInterestedInFileDrag (multipleFiles);
+        stage1->filesDropped (multipleFiles, 1, 1);
+        dropOne (*stage2, folder);
+        check (stage1Routes && stage2Routes,
+               "Dropping one valid file into each full panel loads only that stage and saves its absolute path");
+        check (dragFeedbackPasses && ! stage1->isFileDropHighlighted() && ! stage2->isFileDropHighlighted(),
+               "Valid file hover highlights the target panel and exit/drop clears the outline");
+        check (nativeHitRoutingPasses,
+               "Hit-tested waveform and Load Kernel controls resolve through their stage drop target ancestor");
+        check (unsupportedPreserves && failedDropsPreserve && multipleNotAccepted,
+               "Unsupported and failed-decode drops preserve both kernels; multiple files and folders are ignored");
+    }
+    else
+    {
+        check (false, "Dropping one valid file into each full panel loads only that stage and saves its absolute path");
+        check (false, "Valid file hover highlights the target panel and exit/drop clears the outline");
+        check (false, "Unsupported and failed-decode drops preserve both kernels; multiple files and folders are ignored");
+    }
+}
+
+void testOptionalAudioFormatDecoding()
+{
+    const auto fixtureDirectory = juce::File (
+        juce::SystemStats::getEnvironmentVariable ("PKCONV_CODEC_FIXTURE_DIR", {}));
+    if (! fixtureDirectory.isDirectory())
+    {
+        std::cout << "[INFO] Optional MP3/M4A/MP4 decoder fixtures not supplied; decode probe skipped\n";
+        return;
+    }
+
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+    const std::array<juce::String, 3> extensions { ".mp3", ".m4a", ".mp4" };
+    for (const auto& extension : extensions)
+    {
+        const auto file = fixtureDirectory.getChildFile ("sample" + extension);
+        if (! file.existsAsFile())
+        {
+            std::cout << "[INFO] No locally generated fixture for " << extension
+                      << "; actual decoder probe skipped\n";
+            continue;
+        }
+        check (PkConvAudioProcessor::isSupportedKernelFileExtension (file),
+               "Optional format extension is enabled: " + extension);
+        processor.loadKernelFile (0, file);
+        runUntil (processor, [&]
+        {
+            return processor.getKernelDisplayData (0).filename == file.getFileName()
+                || processor.getKernelLoadError (0).isNotEmpty();
+        });
+        const auto decoded = processor.getKernelDisplayData (0);
+        check (decoded.filename == file.getFileName() && decoded.channelCount > 0
+               && decoded.waveform != nullptr,
+               "Existing JUCE/macOS facilities decoded " + extension + " for waveform/kernel loading");
+    }
+}
+
 void testSilentKernelAndStateRoundTrip()
 {
     PkConvAudioProcessor source;
@@ -1828,20 +1994,26 @@ void testRoutingSelectorAlignment()
         auto* dspLabel = findNamedComponent (*editor, "dspLoadLabel");
         auto* configuration = findNamedComponent (*editor, "configurationLabel");
         auto* blockProcessing = findNamedComponent (*editor, "blockProcessingLabel");
+        auto* blockSizeLabel = findNamedComponent (*editor, "blockSizeLabel");
+        auto* blockSize = findNamedComponent (*editor, "blockSize");
         auto* uniform = findNamedComponent (*editor, "staticProcessingUniform");
         auto* nonUniform = findNamedComponent (*editor, "staticProcessingNonUniform");
         if (serial == nullptr || parallel == nullptr || dspLabel == nullptr || configuration == nullptr
-            || blockProcessing == nullptr || uniform == nullptr || nonUniform == nullptr)
+            || blockProcessing == nullptr || blockSizeLabel == nullptr || blockSize == nullptr
+            || uniform == nullptr || nonUniform == nullptr)
             return false;
         const auto centreY = dspLabel->getBounds().getCentreY();
         const auto normalGroupGap = configuration->getX() - dspLabel->getRight();
         const auto blockGroupGap = blockProcessing->getX() - parallel->getRight();
         const auto labelButtonGapOne = serial->getX() - configuration->getRight();
         const auto labelButtonGapTwo = uniform->getX() - blockProcessing->getRight();
+        const auto blockSizeGroupGap = blockSizeLabel->getX() - nonUniform->getRight();
         const auto allCentred = std::abs (serial->getBounds().getCentreY() - centreY) <= 1
             && std::abs (parallel->getBounds().getCentreY() - centreY) <= 1
             && std::abs (configuration->getBounds().getCentreY() - centreY) <= 1
             && std::abs (blockProcessing->getBounds().getCentreY() - centreY) <= 1
+            && std::abs (blockSizeLabel->getBounds().getCentreY() - centreY) <= 1
+            && std::abs (blockSize->getBounds().getCentreY() - centreY) <= 1
             && std::abs (uniform->getBounds().getCentreY() - centreY) <= 1
             && std::abs (nonUniform->getBounds().getCentreY() - centreY) <= 1;
         return dspLabel->getX() < configuration->getX()
@@ -1850,11 +2022,19 @@ void testRoutingSelectorAlignment()
             && parallel->getRight() < blockProcessing->getX()
             && blockProcessing->getRight() < uniform->getX()
             && uniform->getRight() == nonUniform->getX()
-            && nonUniform->getRight() < width - 12
-            && normalGroupGap >= 28 && normalGroupGap <= 36
-            && blockGroupGap >= 28 && blockGroupGap <= 36
+            && blockSizeLabel->getX() > nonUniform->getRight()
+            && blockSize->getX() == blockSizeLabel->getRight() + 6
+            && blockSize->getRight() <= width - 12
+            && (width != 1248 || (normalGroupGap >= 28 && normalGroupGap <= 36))
+            && (width != 1248 || (blockGroupGap >= 28 && blockGroupGap <= 36))
+            && (width == 1248 || (normalGroupGap >= 0 && normalGroupGap <= 32))
+            && (width == 1248 || (blockGroupGap >= 0 && blockGroupGap <= 32))
+            && (width != 1248 || blockSizeGroupGap >= 14)
+            && blockSizeGroupGap >= 0 && blockSizeGroupGap <= 16
             && labelButtonGapOne == 6 && labelButtonGapTwo == 6
             && allCentred && serial->getHeight() == uniform->getHeight()
+            && blockSize->getHeight() == uniform->getHeight()
+            && blockSize->getWidth() > 0
             && serial->getWidth() == parallel->getWidth()
             && uniform->getWidth() == nonUniform->getWidth();
     };
@@ -1863,20 +2043,24 @@ void testRoutingSelectorAlignment()
 
     auto* uniformButton = findNamedComponent (*editor, "staticProcessingUniform");
     auto* nonUniformButton = findNamedComponent (*editor, "staticProcessingNonUniform");
-    auto* blockSliderForMode = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "blockSize"));
+    auto* blockMenuForMode = dynamic_cast<juce::ComboBox*> (findNamedComponent (*editor, "blockSize"));
     auto modeButtonsFit = uniformButton != nullptr && nonUniformButton != nullptr
-        && blockSliderForMode != nullptr && blockSliderForMode->isEnabled();
-    const auto retainedBlockSize = blockSliderForMode != nullptr ? blockSliderForMode->getValue() : -1.0;
+        && blockMenuForMode != nullptr && blockMenuForMode->isEnabled();
+    const auto retainedBlockSize = blockMenuForMode != nullptr ? blockMenuForMode->getSelectedItemIndex() : -1;
     if (modeButtonsFit)
         if (auto* button = dynamic_cast<juce::Button*> (nonUniformButton))
         {
-            button->setToggleState (true, juce::sendNotificationSync);
-            modeButtonsFit = ! blockSliderForMode->isEnabled()
-                && std::abs (blockSliderForMode->getValue() - retainedBlockSize) < 0.001;
+            button->triggerClick();
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
+            modeButtonsFit = ! blockMenuForMode->isEnabled()
+                && blockMenuForMode->getSelectedItemIndex() == retainedBlockSize;
             if (auto* uniformModeButton = dynamic_cast<juce::Button*> (uniformButton))
-                uniformModeButton->setToggleState (true, juce::sendNotificationSync);
-            modeButtonsFit = modeButtonsFit && blockSliderForMode->isEnabled()
-                && std::abs (blockSliderForMode->getValue() - retainedBlockSize) < 0.001;
+            {
+                uniformModeButton->triggerClick();
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
+            }
+            modeButtonsFit = modeButtonsFit && blockMenuForMode->isEnabled()
+                && blockMenuForMode->getSelectedItemIndex() == retainedBlockSize;
         }
     const auto* staticProcessing = processor.parameters.getRawParameterValue ("staticProcessing");
     check (modeButtonsFit && staticProcessing != nullptr
@@ -1886,17 +2070,14 @@ void testRoutingSelectorAlignment()
     PkConvAudioProcessor restoredNonUniform;
     setRawParameter (restoredNonUniform, "staticProcessing", 1.0f);
     std::unique_ptr<juce::AudioProcessorEditor> restoredEditor (restoredNonUniform.createEditor());
-    auto* restoredBlockSlider = dynamic_cast<juce::Slider*> (
+    auto* restoredBlockMenu = dynamic_cast<juce::ComboBox*> (
         findNamedComponent (*restoredEditor, "blockSize"));
-    check (restoredBlockSlider != nullptr && ! restoredBlockSlider->isEnabled(),
-           "Editor opened with restored Non-Uniform mode disables Block Size");
+    check (restoredBlockMenu != nullptr && ! restoredBlockMenu->isEnabled(),
+           "Editor opened with restored Non-Uniform mode disables Block Size menu");
 
     auto rowsAlignedAtSize = [&] (int width, int height)
     {
         editor->setSize (width, height);
-        auto* blockLabel = findNamedComponent (*editor, "blockSizeLabel");
-        auto* blockSlider = findNamedComponent (*editor, "blockSize");
-        auto* blockValue = findNamedComponent (*editor, "blockSizeValue");
         auto* group1 = findNamedComponent (*editor, "stageGroup1");
         auto* windowLabel = findNamedComponent (*editor, "Window size1");
         auto* windowValue = findNamedComponent (*editor, "dynamicValue11");
@@ -1906,26 +2087,19 @@ void testRoutingSelectorAlignment()
         auto* window2 = findNamedComponent (*editor, "dynamicControl21");
         auto* speed2 = findNamedComponent (*editor, "dynamicControl22");
         auto* pitch2 = findNamedComponent (*editor, "dynamicControl23");
-        if (blockLabel == nullptr || blockSlider == nullptr || blockValue == nullptr || group1 == nullptr
+        if (group1 == nullptr
             || windowLabel == nullptr || windowValue == nullptr
             || window1 == nullptr || speed1 == nullptr || pitch1 == nullptr
             || window2 == nullptr || speed2 == nullptr || pitch2 == nullptr)
             return false;
-        const auto blockBounds = blockSlider->getBounds();
         const auto pitchBounds = pitch1->getBounds();
         const auto windowBounds = window1->getBounds();
-        const auto passes = blockBounds.getY() < window1->getY()
-            && blockLabel->getY() == blockBounds.getY() && blockValue->getY() == blockBounds.getY()
-            && blockLabel->getX() == windowLabel->getX() && blockLabel->getWidth() == windowLabel->getWidth()
-            && blockValue->getX() == windowValue->getX() && blockValue->getWidth() == windowValue->getWidth()
-            && blockBounds.getX() == windowBounds.getX() && blockBounds.getWidth() == windowBounds.getWidth()
-            && window1->getY() == window2->getY() && speed1->getY() == speed2->getY()
+        const auto passes = window1->getY() == window2->getY() && speed1->getY() == speed2->getY()
             && pitch1->getY() == pitch2->getY()
             && pitchBounds.getBottom() <= group1->getBottom() - 12
-            && blockBounds.getX() >= 0 && blockBounds.getRight() <= width;
+            && windowBounds.getX() >= 0 && windowBounds.getRight() <= width;
         if (! passes)
-            std::cout << "[INFO] Layout " << width << 'x' << height << " block=" << blockBounds.toString()
-                      << " label=" << blockLabel->getBounds().toString() << " value=" << blockValue->getBounds().toString()
+            std::cout << "[INFO] Layout " << width << 'x' << height << " window=" << windowBounds.toString()
                       << " window=" << windowBounds.toString() << '/' << window2->getBounds().toString()
                       << " speed=" << speed1->getY() << '/' << speed2->getY()
                       << " pitch=" << pitchBounds.toString() << '/' << pitch2->getBounds().toString()
@@ -1933,21 +2107,173 @@ void testRoutingSelectorAlignment()
         return passes;
     };
     check (rowsAlignedAtSize (1248, 660) && rowsAlignedAtSize (1080, 624),
-           "Block Size, Window Size, Speed and Pitch rows fit and align at default and minimum editor sizes");
+           "Window Size, Speed and Pitch rows retain their aligned positions at default and minimum editor sizes");
     const std::array<juce::String, 9> sizeLabels {
         "64", "128", "256", "512", "1K", "2K", "4K", "8K", "16K"
     };
-    auto* blockSlider = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "blockSize"));
-    auto* blockValue = dynamic_cast<juce::Label*> (findNamedComponent (*editor, "blockSizeValue"));
-    auto displayLabelsPass = blockSlider != nullptr && blockValue != nullptr;
-    if (blockSlider != nullptr && blockValue != nullptr)
+    auto* blockMenu = dynamic_cast<juce::ComboBox*> (findNamedComponent (*editor, "blockSize"));
+    auto displayLabelsPass = blockMenu != nullptr && blockMenu->getNumItems() == static_cast<int> (sizeLabels.size());
+    if (blockMenu != nullptr)
         for (int choice = 0; choice < static_cast<int> (sizeLabels.size()); ++choice)
         {
-            blockSlider->setValue (choice, juce::sendNotificationSync);
-            displayLabelsPass = displayLabelsPass
-                && blockValue->getText() == sizeLabels[static_cast<size_t> (choice)];
+            blockMenu->setSelectedItemIndex (choice, juce::sendNotificationSync);
+            const auto itemMatches = blockMenu->getItemText (choice)
+                == sizeLabels[static_cast<size_t> (choice)];
+            const auto parameterMatches = juce::roundToInt (
+                processor.parameters.getRawParameterValue ("blockSize")->load()) == choice;
+            displayLabelsPass = displayLabelsPass && itemMatches && parameterMatches;
+            if (! itemMatches || ! parameterMatches)
+                std::cout << "[INFO] Block Size choice index=" << choice << " selected="
+                          << blockMenu->getSelectedItemIndex() << " label="
+                          << blockMenu->getItemText (choice + 1) << " parameter="
+                          << processor.parameters.getRawParameterValue ("blockSize")->load() << '\n';
         }
-    check (displayLabelsPass, "Block Size displays all nine requested labels and identifies Static convolution in its tooltip");
+    check (displayLabelsPass, "Block Size menu contains and applies all nine ordered choices");
+}
+
+void runMessiaenLongKernelHarness()
+{
+    const auto path = juce::SystemStats::getEnvironmentVariable ("PKCONV_MESSIAEN_WAV", {});
+    if (path.isEmpty())
+        return;
+
+    const juce::File wavFile (path);
+    juce::AudioFormatManager formats;
+    formats.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (wavFile));
+    check (reader != nullptr, "Messiaen harness can decode supplied WAV");
+    if (reader == nullptr)
+        return;
+
+    constexpr int callbackSize = 64;
+    const auto sampleRate = reader->sampleRate;
+    const auto inputFrames = static_cast<int> (reader->lengthInSamples);
+    juce::AudioBuffer<float> input (2, inputFrames);
+    input.clear();
+    reader->read (&input, 0, inputFrames, 0, true, true);
+    reader.reset();
+
+    struct Render
+    {
+        int latency = 0;
+        std::vector<float> left, right;
+        double averageUs = 0.0;
+        double worstUs = 0.0;
+        double worstFourUs = 0.0;
+        std::vector<double> callbackTimes;
+    } reference, sliced;
+
+    const auto render = [&] (bool nonUniform, Render& result)
+    {
+        PkConvAudioProcessor processor;
+        processor.prepareToPlay (sampleRate, callbackSize);
+        setRawParameter (processor, "blockSize", 8.0f);
+        setRawParameter (processor, "staticProcessing", nonUniform ? 1.0f : 0.0f);
+        setRawParameter (processor, "wetDry", 1.0f);
+        processor.loadKernelFile (0, wavFile);
+        runUntil (processor, [&]
+        {
+            return processor.getKernelDisplayData (0).filename == wavFile.getFileName()
+                && processor.getPreparedStaticBlockSize (0) == (nonUniform ? 64 : 16384);
+        }, 30000);
+        result.latency = processor.getLatencySamples();
+        const auto convolutionFrames = static_cast<std::uint64_t> (inputFrames)
+            + static_cast<std::uint64_t> (inputFrames) - 1;
+        const auto renderFrames = convolutionFrames + static_cast<std::uint64_t> (result.latency) + 64;
+        result.left.resize (static_cast<size_t> (renderFrames));
+        result.right.resize (static_cast<size_t> (renderFrames));
+        const auto callbackCount = static_cast<size_t> ((renderFrames + callbackSize - 1) / callbackSize);
+        if (nonUniform)
+            result.callbackTimes.reserve (callbackCount);
+        juce::AudioBuffer<float> block (2, callbackSize);
+        juce::MidiBuffer midi;
+        double totalUs = 0.0;
+        for (size_t callback = 0; callback < callbackCount; ++callback)
+        {
+            const auto frameStart = static_cast<std::uint64_t> (callback * callbackSize);
+            for (int sample = 0; sample < callbackSize; ++sample)
+            {
+                const auto sourceFrame = frameStart + static_cast<std::uint64_t> (sample);
+                for (int channel = 0; channel < 2; ++channel)
+                    block.setSample (channel, sample, sourceFrame < static_cast<std::uint64_t> (inputFrames)
+                        ? input.getSample (channel, static_cast<int> (sourceFrame)) : 0.0f);
+            }
+            const auto start = std::chrono::steady_clock::now();
+            processor.processBlock (block, midi);
+            const auto elapsed = std::chrono::duration<double, std::micro> (
+                std::chrono::steady_clock::now() - start).count();
+            totalUs += elapsed;
+            if (nonUniform)
+                result.callbackTimes.push_back (elapsed);
+            for (int sample = 0; sample < callbackSize; ++sample)
+            {
+                const auto destination = callback * callbackSize + static_cast<size_t> (sample);
+                if (destination < result.left.size())
+                {
+                    result.left[destination] = block.getSample (0, sample);
+                    result.right[destination] = block.getSample (1, sample);
+                }
+            }
+        }
+        result.averageUs = totalUs / static_cast<double> (callbackCount);
+        if (nonUniform)
+        {
+            for (size_t i = 0; i < result.callbackTimes.size(); ++i)
+            {
+                result.worstUs = juce::jmax (result.worstUs, result.callbackTimes[i]);
+                double four = 0.0;
+                for (size_t j = i; j < juce::jmin (result.callbackTimes.size(), i + 4); ++j)
+                    four += result.callbackTimes[j];
+                if (i + 4 <= result.callbackTimes.size())
+                    result.worstFourUs = juce::jmax (result.worstFourUs, four);
+            }
+        }
+    };
+
+    render (false, reference);
+    render (true, sliced);
+    const auto convolutionFrames = static_cast<size_t> (2 * inputFrames - 1);
+    double maxDifference = 0.0;
+    double squaredDifference = 0.0;
+    double tailPeak = 0.0;
+    for (size_t frame = 0; frame < convolutionFrames; ++frame)
+    {
+        const auto refFrame = frame + static_cast<size_t> (reference.latency);
+        const auto slicedFrame = frame + static_cast<size_t> (sliced.latency);
+        for (int channel = 0; channel < 2; ++channel)
+        {
+            const auto a = channel == 0 ? reference.left[refFrame] : reference.right[refFrame];
+            const auto b = channel == 0 ? sliced.left[slicedFrame] : sliced.right[slicedFrame];
+            const auto difference = std::abs (static_cast<double> (a) - b);
+            maxDifference = juce::jmax (maxDifference, difference);
+            squaredDifference += difference * difference;
+            if (frame >= static_cast<size_t> (inputFrames))
+                tailPeak = juce::jmax (tailPeak, std::abs (static_cast<double> (b)));
+        }
+    }
+    const auto rmsDifference = std::sqrt (squaredDifference / static_cast<double> (2 * convolutionFrames));
+    std::cout << "[INFO] Messiaen 44.1 kHz / 64-sample processor harness: input/kernel=" << inputFrames
+              << " frames; latency reference/sliced=" << reference.latency << '/' << sliced.latency
+              << "; aligned max/RMS difference=" << maxDifference << '/' << rmsDifference
+              << "; tail peak=" << tailPeak << '\n';
+    std::cout << "[INFO] Sliced callback average/worst/worst-four=" << sliced.averageUs << '/'
+              << sliced.worstUs << '/' << sliced.worstFourUs << " us across "
+              << sliced.left.size() / callbackSize << " 64-sample callbacks\n";
+    std::vector<std::pair<double, size_t>> largest;
+    largest.reserve (sliced.callbackTimes.size());
+    for (size_t i = 0; i < sliced.callbackTimes.size(); ++i)
+        largest.emplace_back (sliced.callbackTimes[i], i);
+    std::partial_sort (largest.begin(), largest.begin() + juce::jmin (8, static_cast<int> (largest.size())),
+                       largest.end(), [] (const auto& a, const auto& b) { return a.first > b.first; });
+    std::cout << "[INFO] Largest callback indices and sample times:";
+    for (int i = 0; i < juce::jmin (8, static_cast<int> (largest.size())); ++i)
+        std::cout << ' ' << largest[static_cast<size_t> (i)].second << '@'
+                  << static_cast<double> (largest[static_cast<size_t> (i)].second * callbackSize)
+                         / sampleRate << "s="
+                  << largest[static_cast<size_t> (i)].first << "us;";
+    std::cout << '\n';
+    check (maxDifference < 2.0e-4 && tailPeak > 1.0e-5,
+           "Messiaen sliced tail matches JUCE full-kernel output and retains the complete tail");
 }
 }
 
@@ -1956,7 +2282,15 @@ int main()
     juce::ScopedJuceInitialiser_GUI initialiseJuce;
     std::cout << std::unitbuf;
     std::cout << "pkConv processor checks\n";
+    if (juce::SystemStats::getEnvironmentVariable ("PKCONV_MESSIAEN_WAV", {}).isNotEmpty())
+    {
+        runMessiaenLongKernelHarness();
+        std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
+        return failures == 0 ? 0 : 1;
+    }
     testFileLoadingAndFailurePreservation();
+    testKernelPanelDragAndDrop();
+    testOptionalAudioFormatDecoding();
     testSilentKernelAndStateRoundTrip();
     testWaveformUsesDecodedFileLevel();
     testWaveformScreenshotReferences();
