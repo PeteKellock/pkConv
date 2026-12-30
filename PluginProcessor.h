@@ -76,6 +76,8 @@ public:
     bool waitForKernelRequests (int timeoutMilliseconds);
     static juce::String dynamicParameterId (int stage, const juce::String& control);
     float getDspLoad() const noexcept { return dspLoadPercent.load (std::memory_order_relaxed); }
+    double getActiveSampleRateForUI() const noexcept
+    { return activeSampleRateForUI.load (std::memory_order_relaxed); }
     int getDynamicScanPosition (int stage) const noexcept;
     int getDynamicKernelLength (int stage) const noexcept;
     int getPreparedStaticBlockSize (int stage) const noexcept
@@ -94,6 +96,7 @@ private:
         juce::String fullPath;
         double sampleRate = 0.0;
         double maxChannelEnergy = 0.0;
+        float previewBasePeak = 0.0f;
         std::shared_ptr<const WaveformData> displayWaveform;
         std::shared_ptr<const juce::AudioBuffer<float>> auditionAudio;
         double displaySampleRate = 0.0;
@@ -127,6 +130,7 @@ private:
     std::array<InstallPayload*, 2> deferredRetirement {};
     std::array<InstallPayload*, 2> activeEngines {};
     std::array<InstallPayload*, 2> previousEngines {};
+    std::array<float, 2> compressorEnvelope {};
     std::array<bool, 2> transitionActive {};
     std::array<int, 2> transitionProgress {};
     std::array<int, 2> transitionLengths {};
@@ -142,6 +146,7 @@ private:
     std::array<std::atomic<int>, 2> activeDynamicLengths {};
     std::array<std::atomic<int>, 2> activeStaticBlockSizes {};
     std::array<std::atomic<int>, 2> preparedStaticBlockSizes {};
+    std::array<std::atomic<bool>, 2> restoredDynamicWindowCounts {};
     std::array<std::vector<std::array<float, 2>>, 2> parallelLatencyDelays;
     std::array<std::size_t, 2> parallelLatencyDelayIndices {};
     std::array<std::atomic<double>, 2> auditionHome {};
@@ -182,6 +187,8 @@ private:
     int limiterLookAheadSamples = 0;
     int kernelTransitionSamples = 0;
     double currentSampleRate = 44100.0;
+    std::atomic<double> activeSampleRateForUI { 44100.0 };
+    bool hasPreparedAtLeastOnce = false;
     int maximumBlockSize = 512;
     int activeChannels = 2;
     std::atomic<float> dspLoadPercent { 0.0f };

@@ -106,7 +106,7 @@ private:
     void updateRoutingControls();
     void updateStaticProcessingControls();
     void updateBlockSizeEnabledState();
-    void updateDynamicValueDisplay (int stage, int control);
+    void updateControlValueDisplay (int stage, int control);
     void loadKernelFile (int stage, const juce::File& file);
     static juce::ApplicationProperties& getApplicationProperties();
     static juce::File getRememberedKernelFolder();
@@ -142,11 +142,12 @@ private:
     std::array<std::unique_ptr<KernelWaveform>, 2> waveforms;
     std::array<juce::Label, 2> convolutionTypeLabels;
     std::array<std::array<juce::TextButton, 2>, 2> convolutionTypeButtons;
-    std::array<juce::Label, 2> movementLabels;
-    std::array<std::array<juce::TextButton, 2>, 2> movementButtons;
-    std::array<std::array<juce::Label, 3>, 2> dynamicValueLabels;
-    std::array<std::array<juce::Label, 3>, 2> dynamicSliderLabels;
-    std::array<std::array<juce::Slider, 3>, 2> dynamicSliders;
+    std::array<std::array<juce::Label, 10>, 2> controlValueLabels;
+    std::array<std::array<juce::Label, 10>, 2> controlSliderLabels;
+    std::array<std::array<juce::Slider, 10>, 2> controlSliders;
+    std::array<juce::Label, 2> keepTailsLabels;
+    std::array<juce::ToggleButton, 2> keepTailsButtons { juce::ToggleButton {},
+                                                         juce::ToggleButton {} };
     std::array<std::unique_ptr<juce::FileChooser>, 2> fileChoosers;
     juce::String lastShownError;
     bool syncingDynamicControls = false;
