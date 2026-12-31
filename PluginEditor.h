@@ -76,6 +76,8 @@ class KernelWaveform final : public juce::Component
 public:
     KernelWaveform (juce::String titleIn, int stageIn, PkConvAudioProcessor& processorIn);
     void setData (PkConvAudioProcessor::KernelDisplayData dataIn, juce::String loadErrorIn);
+    void setDecay (float decayValue);
+    float getDecay() const noexcept { return decay; }
     void paint (juce::Graphics& graphics) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent& event) override;
@@ -84,6 +86,7 @@ private:
     juce::String title;
     juce::String loadError;
     PkConvAudioProcessor::KernelDisplayData data;
+    float decay = 1.0f;
     int stage = 0;
     PkConvAudioProcessor& processor;
     KernelAuditionButton auditionButton;
@@ -107,6 +110,8 @@ private:
     void updateStaticProcessingControls();
     void updateBlockSizeEnabledState();
     void updateControlValueDisplay (int stage, int control);
+    int maximumWindowCount() const noexcept;
+    int defaultWindowCount() const noexcept;
     void loadKernelFile (int stage, const juce::File& file);
     static juce::ApplicationProperties& getApplicationProperties();
     static juce::File getRememberedKernelFolder();

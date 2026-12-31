@@ -451,6 +451,16 @@ void KernelWaveform::setData (PkConvAudioProcessor::KernelDisplayData dataIn,
     repaint();
 }
 
+void KernelWaveform::setDecay (float decayValue)
+{
+    const auto next = juce::jlimit (0.0f, 1.0f, decayValue);
+    if (std::abs (decay - next) > 1.0e-6f)
+    {
+        decay = next;
+        repaint();
+    }
+}
+
 void KernelWaveform::paint (juce::Graphics& g)
 {
     auto bounds = getLocalBounds().toFloat();
@@ -619,6 +629,31 @@ void KernelWaveform::paint (juce::Graphics& g)
         g.fillPath (envelope);
     }
 
+    if (data.waveform != nullptr && data.channelCount > 0
+        && ! data.waveform->channels[0].samples.empty())
+    {
+        const auto sampleCount = static_cast<int> (data.waveform->channels[0].samples.size());
+        const auto top = static_cast<float> (plot.getY()) + ui (3.0f);
+        const auto bottom = static_cast<float> (plot.getBottom()) - ui (1.0f);
+        juce::Path decayTrace;
+        for (int column = 0; column < plotWidth; ++column)
+        {
+            const auto sample = plotWidth <= 1 || sampleCount <= 1 ? 0
+                : juce::roundToInt (static_cast<double> (column) * (sampleCount - 1)
+                    / static_cast<double> (plotWidth - 1));
+            const auto gain = PkConvAudioProcessor::decayEnvelopeGain (
+                decay, sampleCount, data.sampleRate, sample);
+            const auto y = bottom - (bottom - top) * gain;
+            const auto x = static_cast<float> (plot.getX() + column);
+            if (column == 0)
+                decayTrace.startNewSubPath (x, y);
+            else
+                decayTrace.lineTo (x, y);
+        }
+        g.setColour (juce::Colour (0xffc4c9cf).withAlpha (0.9f));
+        g.strokePath (decayTrace, juce::PathStrokeType (ui (1.0f)));
+    }
+
     const auto markerX = [&] (double seconds)
     {
         return plot.getX() + juce::roundToInt (juce::jlimit (0.0, 1.0, seconds / data.durationSeconds)
@@ -644,6 +679,7 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
                     16.0f, primaryTextColour);
     configureLabel (wetDryLabel, "Dry/Wet", 20.0f, primaryTextColour, true);
     configureLabel (wetDryValue, "100%", 17.0f);
+    wetDryValue.setName ("wetDryValue");
     wetDryValue.setJustificationType (juce::Justification::centredRight);
     configureLabel (dspLoadLabel, "DSP Load: 0.0%", 20.0f);
     dspLoadLabel.setName ("dspLoadLabel");
@@ -697,6 +733,7 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
     wetDrySlider.setSliderStyle (juce::Slider::LinearHorizontal);
     wetDrySlider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
     wetDrySlider.setRange (0.0, 1.0, 0.001);
+    wetDrySlider.setDoubleClickReturnValue (true, 1.0);
     wetDrySlider.setColour (juce::Slider::trackColourId, accentColour);
     wetDrySlider.setColour (juce::Slider::backgroundColourId, inactiveTrackColour);
     addAndMakeVisible (wetDrySlider);
@@ -740,6 +777,7 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
         filenameLabels[i].setName ("kernelFilename" + juce::String (stage + 1));
         stageGroups[i].addAndMakeVisible (filenameLabels[i]);
         waveforms[i] = std::make_unique<KernelWaveform> ("Kernel " + juce::String (stage + 1), stage, audioProcessor);
+        waveforms[i]->setName ("kernelWaveform" + juce::String (stage + 1));
         stageGroups[i].addAndMakeVisible (*waveforms[i]);
 
         configureLabel (convolutionTypeLabels[i], "Convolution Mode", 20.0f);
@@ -808,15 +846,38 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
                     if (side == 0)
                     {
                         if (control == 0) slider.setRange (0.0, 1.0, 0.001);
-                        else if (control == 1) slider.setRange (50.0, 8000.0, 0.01);
+                        else if (control == 1)
+                            slider.setNormalisableRange ({ 50.0, 12800.0,
+                                [] (double start, double end, double proportion)
+                                {
+                                    return start * std::pow (end / start,
+                                        juce::jlimit (0.0, 1.0, proportion));
+                                },
+                                [] (double start, double end, double inputValue)
+                                {
+                                    return std::log (juce::jlimit (start, end, inputValue) / start)
+                                        / std::log (end / start);
+                                },
+                                [] (double start, double end, double inputValue)
+                                {
+                                    return juce::jlimit (start, end,
+                                        std::round (inputValue * 100.0) / 100.0);
+                                } });
                         else if (control == 2) slider.setRange (-30.0, 30.0, 0.01);
                         else if (control == 3) slider.setRange (-24.0, 24.0, 1.0);
                         else slider.setRange (1.0, 100.0, 0.01);
                     }
-                    else if (control == 0) slider.setRange (1.0, 999.0, 1.0);
+                    else if (control == 0)
+                        slider.setRange (1.0, static_cast<double> (maximumWindowCount()), 1.0);
                     else if (control == 1) slider.setRange (-4.0, 4.0, 0.01);
                     else if (control == 2) slider.setRange (0.0, 1.0, 0.001);
                     else slider.setRange (0.0, 50.0, 1.0);
+                    const std::array<double, 5> sharedDefaults { 1.0, 1000.0, 0.0, 0.0, 1.0 };
+                    const std::array<double, 4> dynamicDefaults {
+                        static_cast<double> (defaultWindowCount()), 1.0, 0.0, 25.0 };
+                    const auto resetValue = side == 0 ? sharedDefaults[static_cast<size_t> (control)]
+                        : dynamicDefaults[static_cast<size_t> (control)];
+                    slider.setDoubleClickReturnValue (true, resetValue);
                     if (side == 0 && control == 2)
                         slider.setSkewFactorFromMidPoint (0.0);
                     if (side == 0 || control < 4)
@@ -826,10 +887,16 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
                         slider.onValueChange = [this, stage, control, side, actualIndex, id]
                         {
                             if (! syncingDynamicControls)
+                            {
                                 if (auto* parameter = audioProcessor.parameters.getParameter (id))
                                     parameter->setValueNotifyingHost (parameter->convertTo0to1 (
                                         static_cast<float> (controlSliders[static_cast<size_t> (stage)]
                                             [actualIndex].getValue())));
+                                if (side == 0 && control == 0)
+                                    waveforms[static_cast<size_t> (stage)]->setDecay (
+                                        static_cast<float> (controlSliders[static_cast<size_t> (stage)]
+                                            [actualIndex].getValue()));
+                            }
                         updateControlValueDisplay (stage, control + side * 5);
                         };
                         stageGroups[i].addAndMakeVisible (slider);
@@ -1017,9 +1084,16 @@ void PkConvAudioProcessorEditor::resized()
                     const auto switchHeight = rowBounds.getHeight();
                     const auto switchWidth = juce::jmax (32, ui (48));
                     const auto switchHeightForLook = juce::jmax (18, ui (26));
-                    const auto offThumbOffset = ui (2) + ui (3) + (switchHeightForLook - ui (6)) / 2;
-                    const auto scatterThumbX = controlSliders[index][7].getX() + ui (2);
-                    const auto switchX = scatterThumbX - offThumbOffset;
+                    const auto buttonWidth = switchWidth + ui (4);
+                    const auto trackLeftInButton = static_cast<float> (buttonWidth)
+                        - ui (2.0f) - static_cast<float> (switchWidth);
+                    const auto offThumbCentreInButton = trackLeftInButton + ui (3.0f)
+                        + (static_cast<float> (switchHeightForLook) - ui (6.0f)) * 0.5f;
+                    const auto& scatterSlider = controlSliders[index][7];
+                    const auto scatterThumbX = static_cast<float> (scatterSlider.getX())
+                        + scatterSlider.getPositionOfValue (scatterSlider.getMinimum());
+                    const auto switchX = juce::roundToInt (
+                        scatterThumbX - offThumbCentreInButton) + 2;
                     tailsSwitch.setBounds (switchX, rowBounds.getY(), switchWidth + ui (4), switchHeight);
                     continue;
                 }
@@ -1144,6 +1218,9 @@ void PkConvAudioProcessorEditor::updateStageDisplay (int stage)
 {
     const auto data = audioProcessor.getKernelDisplayData (stage);
     const auto index = static_cast<size_t> (stage);
+    if (const auto* decay = audioProcessor.parameters.getRawParameterValue (
+            PkConvAudioProcessor::dynamicParameterId (stage, "Decay")))
+        waveforms[index]->setDecay (decay->load (std::memory_order_acquire));
     const auto font = filenameLabels[index].getFont();
     filenameLabels[index].setText (fitFilename (data.filename, font,
         static_cast<float> (filenameLabels[index].getWidth())), juce::dontSendNotification);
@@ -1155,6 +1232,14 @@ void PkConvAudioProcessorEditor::updateDynamicControls (int stage)
 {
     const auto index = static_cast<size_t> (stage);
     const auto isDynamic = convolutionTypeButtons[index][1].getToggleState();
+    if (isDynamic)
+    {
+        const auto* staticProcessing = audioProcessor.parameters.getRawParameterValue ("staticProcessing");
+        if (staticProcessing != nullptr && juce::roundToInt (staticProcessing->load()) != 0)
+            if (auto* parameter = audioProcessor.parameters.getParameter ("staticProcessing"))
+                parameter->setValueNotifyingHost (parameter->convertTo0to1 (0.0f));
+        updateStaticProcessingControls();
+    }
     const auto textAlpha = isDynamic ? 1.0f : 0.42f;
     for (size_t control = 5; control < 9; ++control)
     {
@@ -1212,6 +1297,32 @@ void PkConvAudioProcessorEditor::updateBlockSizeEnabledState()
                               primaryTextColour.withMultipliedAlpha (alpha));
 }
 
+int PkConvAudioProcessorEditor::maximumWindowCount() const noexcept
+{
+    const std::array<int, 9> blocks { 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384 };
+    const auto* choiceParameter = audioProcessor.parameters.getRawParameterValue ("blockSize");
+    const auto blockChoice = juce::jlimit (0, 8, juce::roundToInt (
+        choiceParameter != nullptr ? choiceParameter->load() : 2.0f));
+    const auto rate = juce::jmax (1.0, audioProcessor.getActiveSampleRateForUI());
+    const auto budget = static_cast<std::uint64_t> (std::floor (rate * 2.0));
+    std::uint64_t capacity = 1;
+    while (capacity * 2u <= budget) capacity *= 2u;
+    const auto maximum = juce::jlimit (1, 999, static_cast<int> (
+        capacity / static_cast<std::uint64_t> (blocks[static_cast<size_t> (blockChoice)])));
+    return maximum;
+}
+
+int PkConvAudioProcessorEditor::defaultWindowCount() const noexcept
+{
+    const std::array<int, 9> blocks { 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384 };
+    const auto* choiceParameter = audioProcessor.parameters.getRawParameterValue ("blockSize");
+    const auto blockChoice = juce::jlimit (0, 8, juce::roundToInt (
+        choiceParameter != nullptr ? choiceParameter->load() : 2.0f));
+    const auto block = blocks[static_cast<size_t> (blockChoice)];
+    const auto rate = juce::jmax (1.0, audioProcessor.getActiveSampleRateForUI());
+    return juce::jlimit (1, maximumWindowCount(), juce::roundToInt (0.1 * rate / block));
+}
+
 void PkConvAudioProcessorEditor::updateControlValueDisplay (int stage, int control)
 {
     const auto index = static_cast<size_t> (stage);
@@ -1220,8 +1331,12 @@ void PkConvAudioProcessorEditor::updateControlValueDisplay (int stage, int contr
     if (control == 0) text = juce::String (value, 2);
     else if (control == 1) text = value >= 1000.0 ? juce::String (value / 1000.0, 1) + " kHz"
                                                   : juce::String (juce::roundToInt (value)) + " Hz";
-    else if (control == 2 || control == 7) text = juce::String (value, control == 2 ? 0 : 2)
-        + (control == 2 ? " dB" : "");
+    else if (control == 2 || control == 7)
+    {
+        const auto displayValue = control == 2 && std::abs (value) < 0.005 ? 0.0 : value;
+        text = juce::String (displayValue, control == 2 ? 0 : 2)
+            + (control == 2 ? " dB" : "");
+    }
     else if (control == 3)
     {
         const auto pitch = juce::roundToInt (value);
@@ -1291,6 +1406,7 @@ void PkConvAudioProcessorEditor::timerCallback()
                         capacity / static_cast<std::uint64_t> (blocks[static_cast<size_t> (blockChoice)])));
                     if (std::abs (slider.getMaximum() - maximum) > 0.001)
                         slider.setRange (1.0, static_cast<double> (maximum), 1.0);
+                    slider.setDoubleClickReturnValue (true, static_cast<double> (defaultWindowCount()));
                 }
                 if (std::abs (slider.getValue() - raw->load()) > 0.0001)
                     slider.setValue (raw->load(), juce::dontSendNotification);
@@ -1300,6 +1416,9 @@ void PkConvAudioProcessorEditor::timerCallback()
         const auto* keep = audioProcessor.parameters.getRawParameterValue (
             PkConvAudioProcessor::dynamicParameterId (stage, "KeepTails"));
         keepTailsButtons[index].setToggleState (keep != nullptr && keep->load() >= 0.5f, juce::dontSendNotification);
+        if (const auto* decay = audioProcessor.parameters.getRawParameterValue (
+                PkConvAudioProcessor::dynamicParameterId (stage, "Decay")))
+            waveforms[index]->setDecay (decay->load());
         if (modeChanged)
             updateDynamicControls (stage);
     }

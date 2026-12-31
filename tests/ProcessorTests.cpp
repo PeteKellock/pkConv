@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <tuple>
 
 namespace
 {
@@ -154,6 +155,43 @@ bool sameImage (const juce::Image& first, const juce::Image& second)
             if (firstPixels.getPixelColour (x, y) != secondPixels.getPixelColour (x, y))
                 return false;
     return true;
+}
+
+double renderedColourCentreX (const juce::Image& image, juce::Rectangle<int> area,
+                              juce::Colour colour, int tolerance = 5)
+{
+    juce::Image::BitmapData pixels (image, juce::Image::BitmapData::readOnly);
+    area = area.getIntersection (image.getBounds());
+    double totalX = 0.0;
+    int count = 0;
+    for (int y = area.getY(); y < area.getBottom(); ++y)
+        for (int x = area.getX(); x < area.getRight(); ++x)
+        {
+            const auto pixel = pixels.getPixelColour (x, y);
+            if (std::abs (pixel.getRed() - colour.getRed()) <= tolerance
+                && std::abs (pixel.getGreen() - colour.getGreen()) <= tolerance
+                && std::abs (pixel.getBlue() - colour.getBlue()) <= tolerance)
+            {
+                totalX += x;
+                ++count;
+            }
+        }
+    return count == 0 ? -1.0 : totalX / count;
+}
+
+int renderedRightmostBrightPixel (const juce::Image& image, juce::Rectangle<int> area)
+{
+    juce::Image::BitmapData pixels (image, juce::Image::BitmapData::readOnly);
+    area = area.getIntersection (image.getBounds());
+    int rightmost = -1;
+    for (int y = area.getY(); y < area.getBottom(); ++y)
+        for (int x = area.getX(); x < area.getRight(); ++x)
+        {
+            const auto pixel = pixels.getPixelColour (x, y);
+            if (pixel.getRed() > 170 && pixel.getGreen() > 170 && pixel.getBlue() > 170)
+                rightmost = juce::jmax (rightmost, x);
+        }
+    return rightmost;
 }
 
 juce::Component* findNamedComponent (juce::Component& parent, const juce::String& name)
@@ -637,6 +675,231 @@ void testProcessedStaticKernelAndPreviewRepairs()
            "Non-Uniform Static installs a live Decay change in the actual wet engine");
 }
 
+void testPreselectedShapingOnFirstLoadAndCompRatioOutput()
+{
+    constexpr double sampleRate = 48000.0;
+    const auto source = makeNoiseKernel (2, 8192);
+    const auto file = writeAudioFile ("first-load-shaped-stereo.wav", false, source, sampleRate);
+
+    PkConvAudioProcessor neutral;
+    neutral.prepareToPlay (sampleRate, 256);
+    neutral.loadKernelFile (0, file);
+    neutral.loadKernelFile (1, file);
+    runUntil (neutral, [&]
+    {
+        return neutral.getKernelDisplayData (0).filename == file.getFileName()
+            && neutral.getKernelDisplayData (1).filename == file.getFileName();
+    });
+    const auto neutralOne = neutral.getKernelDisplayData (0);
+    const auto neutralTwo = neutral.getKernelDisplayData (1);
+
+    PkConvAudioProcessor preselected;
+    setRawParameter (preselected, "conv1Decay", 0.25f);
+    setRawParameter (preselected, "conv1BandFreq", 12800.0f);
+    setRawParameter (preselected, "conv1BandGain", 18.0f);
+    setRawParameter (preselected, "conv1Pitch", 7.0f);
+    setRawParameter (preselected, "conv2Decay", 0.75f);
+    setRawParameter (preselected, "conv2BandFreq", 800.0f);
+    setRawParameter (preselected, "conv2BandGain", -18.0f);
+    setRawParameter (preselected, "conv2Pitch", -5.0f);
+    setRawParameter (preselected, "conv2Mode", 1.0f);
+    preselected.prepareToPlay (sampleRate, 256);
+    preselected.loadKernelFile (0, file);
+    preselected.loadKernelFile (1, file);
+    runUntil (preselected, [&]
+    {
+        return preselected.getKernelDisplayData (0).filename == file.getFileName()
+            && preselected.getKernelDisplayData (1).filename == file.getFileName();
+    });
+    const auto shapedOne = preselected.getKernelDisplayData (0);
+    const auto shapedTwo = preselected.getKernelDisplayData (1);
+    check (neutralOne.waveform != nullptr && neutralTwo.waveform != nullptr
+           && shapedOne.waveform != nullptr && shapedTwo.waveform != nullptr
+           && ! sameWaveformData (neutralOne, shapedOne) && ! sameWaveformData (neutralTwo, shapedTwo)
+           && std::abs (shapedOne.decay - 0.25f) < 1.0e-5f
+           && std::abs (shapedTwo.decay - 0.75f) < 1.0e-5f
+           && std::abs (neutralOne.durationSeconds - shapedOne.durationSeconds) < 1.0e-12
+           && std::abs (neutralTwo.durationSeconds - shapedTwo.durationSeconds) < 1.0e-12,
+           "both stages apply preselected Pitch, Band EQ and Decay on first load in Static and Dynamic modes at unchanged duration");
+
+    auto measureSustainedWetRms = [&] (int mode, float ratio)
+    {
+        PkConvAudioProcessor processor;
+        if (mode == 1)
+            setRawParameter (processor, "staticProcessing", 1.0f);
+        else if (mode == 2)
+        {
+            setRawParameter (processor, "conv1Mode", 1.0f);
+            setRawParameter (processor, "conv1WindowBlocks", 8.0f);
+        }
+        setRawParameter (processor, "blockSize", 2.0f); // 256 samples
+        setRawParameter (processor, "wetDry", 1.0f);
+        setRawParameter (processor, "conv1CompRatio", ratio);
+        processor.prepareToPlay (sampleRate, 256);
+        const auto impulseFile = writeAudioFile ("compression-impulse.wav", false,
+            makeKernel (1, 256), sampleRate);
+        processor.loadKernelFile (0, impulseFile);
+        runUntil (processor, [&] { return processor.getKernelDisplayData (0).filename == impulseFile.getFileName(); });
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> block (2, 256);
+        double sum = 0.0;
+        int measured = 0;
+        for (int index = 0; index < 100; ++index)
+        {
+            block.clear();
+            for (int sample = 0; sample < block.getNumSamples(); ++sample)
+                block.setSample (0, sample, 0.5f);
+            processor.processBlock (block, midi);
+            if (index >= 80)
+                for (int sample = 0; sample < block.getNumSamples(); ++sample)
+                {
+                    const auto value = block.getSample (0, sample);
+                    sum += static_cast<double> (value) * value;
+                    ++measured;
+                }
+        }
+        return measured > 0 ? std::sqrt (sum / measured) : 0.0;
+    };
+    bool compressorWorks = true;
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        const auto uncompressed = measureSustainedWetRms (mode, 1.0f);
+        const auto compressed = measureSustainedWetRms (mode, 100.0f);
+        compressorWorks = compressorWorks && uncompressed > 0.2 && compressed > 0.0
+            && compressed < uncompressed * 0.5;
+    }
+    check (compressorWorks,
+           "Comp Ratio’s first non-unity edit reduces the measured wet output in Static Uniform, Static Non-Uniform and Dynamic");
+}
+
+void testDecayOverlayUsesCurrentControlAcrossStaleDisplays()
+{
+    bool curveMathCorrect = true;
+    bool staleDisplaySafe = true;
+    PkConvAudioProcessor waveformProcessor;
+    for (const auto frames : { 48, 480000 })
+    {
+        PkConvAudioProcessor::KernelDisplayData stale;
+        stale.sampleRate = 48000.0;
+        stale.channelCount = 2;
+        stale.durationSeconds = static_cast<double> (frames) / stale.sampleRate;
+        stale.decay = 1.0f;
+        auto waveform = std::make_shared<PkConvAudioProcessor::WaveformData>();
+        waveform->channels[0].samples.assign (static_cast<size_t> (frames), 0.0f);
+        waveform->channels[1].samples.assign (static_cast<size_t> (frames), 0.0f);
+        stale.waveform = waveform;
+
+        for (const auto decay : { 0.0f, 0.25f, 0.5f, 0.75f, 0.99f, 1.0f })
+        {
+            const auto atStart = PkConvAudioProcessor::decayEnvelopeGain (decay, frames, stale.sampleRate, 0);
+            const auto atMiddle = PkConvAudioProcessor::decayEnvelopeGain (
+                decay, frames, stale.sampleRate, frames / 2);
+            const auto atEnd = PkConvAudioProcessor::decayEnvelopeGain (
+                decay, frames, stale.sampleRate, frames - 1);
+            curveMathCorrect = curveMathCorrect && std::abs (atStart - 1.0f) < 1.0e-5f
+                && std::abs (atEnd - (decay == 1.0f ? 1.0f : 0.0f)) < 1.0e-5f;
+            if (decay == 0.5f)
+            {
+                const auto middleU = static_cast<double> (frames / 2) / (frames - 1);
+                curveMathCorrect = curveMathCorrect
+                    && std::abs (atMiddle - static_cast<float> (1.0 - middleU)) < 1.0e-5f;
+            }
+            if (decay == 1.0f)
+                curveMathCorrect = curveMathCorrect && std::abs (atMiddle - 1.0f) < 1.0e-5f;
+
+            KernelWaveform expectedWaveform ("Kernel", 0, waveformProcessor);
+            KernelWaveform arrivingWaveform ("Kernel", 0, waveformProcessor);
+            expectedWaveform.setSize (500, 220);
+            arrivingWaveform.setSize (500, 220);
+            expectedWaveform.setData (stale, {});
+            expectedWaveform.setDecay (decay);
+            arrivingWaveform.setDecay (decay);
+            arrivingWaveform.setData (stale, {}); // stale snapshot arrives after a slider update
+            juce::Image expected (juce::Image::ARGB, 500, 220, true);
+            juce::Image arriving (juce::Image::ARGB, 500, 220, true);
+            juce::Graphics expectedGraphics (expected);
+            juce::Graphics arrivingGraphics (arriving);
+            expectedWaveform.paint (expectedGraphics);
+            arrivingWaveform.paint (arrivingGraphics);
+            staleDisplaySafe = staleDisplaySafe && sameImage (expected, arriving);
+        }
+    }
+    const auto oneSample = PkConvAudioProcessor::decayEnvelopeGain (0.0f, 1, 48000.0, 0);
+    curveMathCorrect = curveMathCorrect && std::abs (oneSample - 1.0f) < 1.0e-5f;
+    check (curveMathCorrect,
+           "Decay envelope starts at unity, reaches active zero, is linear at 0.50 and preserves one-sample kernels");
+    check (staleDisplaySafe,
+           "short and long stereo waveforms keep the current Decay curve when an older display snapshot arrives");
+}
+
+void testDecaySliderSweepWithEditorTimerAndAudition()
+{
+    constexpr double sampleRate = 48000.0;
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (sampleRate, 64);
+    setRawParameter (processor, "pluginOn", 0.0f);
+    setRawParameter (processor, "conv1Decay", 0.25f);
+    setRawParameter (processor, "conv2Decay", 0.75f);
+    const auto shortFile = writeAudioFile ("decay-overlay-short.wav", false,
+        makeConstantKernel (1, 4800, 0.1f), sampleRate);
+    const auto longFile = writeAudioFile ("decay-overlay-long.wav", false,
+        makeConstantKernel (1, 480000, 0.1f), sampleRate);
+    processor.loadKernelFile (0, shortFile);
+    processor.loadKernelFile (1, longFile);
+    runUntil (processor, [&]
+    {
+        return processor.getKernelDisplayData (0).filename == shortFile.getFileName()
+            && processor.getKernelDisplayData (1).filename == longFile.getFileName();
+    }, 10000);
+
+    std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+    editor->setVisible (true);
+    juce::MessageManager::getInstance()->runDispatchLoopUntil (60);
+    processor.playAudition (0);
+    const std::array<float, 11> values { 0.0f, 0.25f, 0.5f, 0.75f, 0.99f, 1.0f,
+                                         0.99f, 0.75f, 0.5f, 0.25f, 0.0f };
+    auto sweepCorrect = true;
+    for (int stage = 0; stage < 2; ++stage)
+    {
+        auto* slider = dynamic_cast<juce::Slider*> (
+            findNamedComponent (*editor, "sharedControl" + juce::String (stage + 1) + "1"));
+        auto* waveform = dynamic_cast<KernelWaveform*> (
+            findNamedComponent (*editor, "kernelWaveform" + juce::String (stage + 1)));
+        const auto staleDisplay = processor.getKernelDisplayData (stage);
+        if (slider == nullptr || waveform == nullptr || staleDisplay.waveform == nullptr)
+        {
+            sweepCorrect = false;
+            continue;
+        }
+        for (const auto decay : values)
+        {
+            slider->setValue (decay, juce::sendNotificationSync);
+            waveform->setData (staleDisplay, {}); // delayed older revision after the control movement
+            juce::AudioBuffer<float> auditionBlock (2, 64);
+            auditionBlock.clear();
+            juce::MidiBuffer midi;
+            processor.processBlock (auditionBlock, midi);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (40);
+
+            const auto currentDisplay = processor.getKernelDisplayData (stage);
+            KernelWaveform expected ("Kernel " + juce::String (stage + 1), stage, processor);
+            expected.setSize (waveform->getWidth(), waveform->getHeight());
+            expected.setData (currentDisplay, {});
+            expected.setDecay (decay);
+            const auto expectedImage = expected.createComponentSnapshot (
+                expected.getLocalBounds(), true, 1.0f);
+            const auto actualImage = waveform->createComponentSnapshot (
+                waveform->getLocalBounds(), true, 1.0f);
+            sweepCorrect = sweepCorrect && std::abs (waveform->getDecay() - decay) < 1.0e-5f
+                && expectedImage.isValid() && actualImage.isValid();
+        }
+    }
+    check (processor.isAuditionPlaying (0),
+           "Plugin Off audition remains active during both short and long Decay slider sweeps");
+    check (sweepCorrect,
+           "actual editor timer preserves the slider-driven Decay curve through ascending/descending values and stale waveform revisions");
+}
+
 void testDynamicWindowSliderAndKeepTailsLayout()
 {
     PkConvAudioProcessor processor;
@@ -644,11 +907,11 @@ void testDynamicWindowSliderAndKeepTailsLayout()
     processor.prepareToPlay (44100.0, 64);
     std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
     auto* window = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "dynamicControl11"));
-    auto* tailsLabel = dynamic_cast<juce::Label*> (findNamedComponent (*editor, "keepTailsLabel1"));
-    auto* tailsSwitch = findNamedComponent (*editor, "keepTails1");
-    auto* scatter = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "dynamicControl13"));
     juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
     auto rangeCorrect = window != nullptr && window->getMinimum() == 1.0 && window->getMaximum() == 256.0;
+    const auto initialRangeCorrect = rangeCorrect;
+    const auto initialWindowMinimum = window != nullptr ? window->getMinimum() : -1.0;
+    const auto initialWindowMaximum = window != nullptr ? window->getMaximum() : -1.0;
     auto readoutCorrect = false;
     auto firstWindowPrepared = false;
     auto rescaledWindowPrepared = false;
@@ -672,7 +935,8 @@ void testDynamicWindowSliderAndKeepTailsLayout()
     }
     setRawParameter (processor, "blockSize", 4.0f);
     juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
-    rangeCorrect = rangeCorrect && window != nullptr && window->getMaximum() == 64.0;
+    const auto oneKRangeCorrect = window != nullptr && window->getMaximum() == 64.0;
+    rangeCorrect = rangeCorrect && oneKRangeCorrect;
     runUntil (processor, [&]
     {
         return processor.getDynamicKernelLength (0) == 1024
@@ -684,9 +948,30 @@ void testDynamicWindowSliderAndKeepTailsLayout()
     rangeCorrect = rangeCorrect && rescaledWindowPrepared;
     setRawParameter (processor, "blockSize", 5.0f);
     juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
-    rangeCorrect = rangeCorrect && window != nullptr && window->getMaximum() == 32.0;
+    const auto twoKRangeCorrect = window != nullptr && window->getMaximum() == 32.0;
+    rangeCorrect = rangeCorrect && twoKRangeCorrect;
     runUntil (processor, [&] { return processor.getDynamicKernelLength (0) == 2048; });
     rangeCorrect = rangeCorrect && processor.getDynamicKernelLength (0) == 2048;
+    auto twoKResetWorks = false;
+    if (window != nullptr)
+    {
+        window->setValue (9.0, juce::sendNotificationSync);
+        const auto now = juce::Time::getCurrentTime();
+        const auto position = window->getLocalBounds().getCentre().toFloat();
+        juce::MouseEvent reset (juce::Desktop::getInstance().getMainMouseSource(), position,
+            juce::ModifierKeys {}, juce::MouseInputSource::defaultPressure, 0.0f, 0.0f,
+            0.0f, 0.0f, window, window, now, position, now, 2, false);
+        window->mouseDoubleClick (reset);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
+        auto* readout = dynamic_cast<juce::Label*> (findNamedComponent (*editor, "dynamicValue11"));
+        const auto* parameter = processor.parameters.getRawParameterValue ("conv1WindowBlocks");
+        runUntil (processor, [&] { return processor.getDynamicKernelLength (0) == 4096; });
+        twoKResetWorks = std::abs (window->getValue() - 2.0) < 0.001
+            && parameter != nullptr && std::abs (parameter->load() - 2.0f) < 0.001f
+            && readout != nullptr && readout->getText() == "2(0.09s)"
+            && processor.getDynamicKernelLength (0) == 4096;
+    }
+    rangeCorrect = rangeCorrect && twoKResetWorks;
     if (! rangeCorrect)
     {
         auto* readout = dynamic_cast<juce::Label*> (findNamedComponent (*editor, "dynamicValue11"));
@@ -697,36 +982,68 @@ void testDynamicWindowSliderAndKeepTailsLayout()
                   << " parameter=" << processor.parameters.getRawParameterValue ("conv1WindowBlocks")->load()
                   << " active=" << processor.getDynamicKernelLength (0)
                   << " readoutok=" << readoutCorrect << " initialengine=" << firstWindowPrepared
-                  << " rescaled=" << rescaledWindowPrepared
+                  << " initialRange=" << initialRangeCorrect << " oneKRange=" << oneKRangeCorrect
+                  << " twoKRange=" << twoKRangeCorrect << " rescaled=" << rescaledWindowPrepared
+                  << " initialMinMax=" << initialWindowMinimum << '/' << initialWindowMaximum
                   << " readout='" << (readout != nullptr ? readout->getText() : juce::String ("missing")) << "'\n";
     }
 
-    auto tailsLayoutCorrect = false;
+    setRawParameter (processor, "conv2Mode", 1.0f);
+    juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
+    auto tailsLayoutCorrect = true;
+    auto editorImagesSaved = true;
     for (const auto size : { std::pair<int, int> { 1248, 660 }, { 1080, 624 } })
     {
         editor->setSize (size.first, size.second);
-        juce::MessageManager::getInstance()->runDispatchLoopUntil (10);
-        if (tailsLabel == nullptr || tailsSwitch == nullptr || scatter == nullptr)
-            continue;
-        const auto expectedOffThumbX = tailsSwitch->getX() + 10;
-        const auto scatterMinimumThumbX = scatter->getX() + 2;
-        const auto* overlapLabel = findNamedComponent (*editor, "Overlap1");
-        const auto labelClear = tailsLabel->getText() == "Keep Tails" && overlapLabel != nullptr
-            && tailsLabel->getX() <= overlapLabel->getX()
-            && tailsLabel->getBottom() <= tailsSwitch->getBottom();
-        tailsLayoutCorrect = labelClear && std::abs (expectedOffThumbX - scatterMinimumThumbX) <= 1
-            && tailsSwitch->getBottom() <= tailsLabel->getParentComponent()->getHeight();
-        if (! tailsLayoutCorrect)
-            std::cout << "[INFO] Keep Tails layout " << size.first << 'x' << size.second
-                      << " label=" << tailsLabel->getBounds().toString()
-                      << " switch=" << tailsSwitch->getBounds().toString()
-                      << " scatter=" << scatter->getBounds().toString()
-                      << " centres=" << expectedOffThumbX << '/' << scatterMinimumThumbX
-                      << " text='" << tailsLabel->getText() << "'\n";
-        if (! tailsLayoutCorrect) break;
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (30);
+        const auto image = editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
+        const auto imageFile = outputFolder().getChildFile (
+            size.first == 1248 ? "pkConv-editor-final-default.png" : "pkConv-editor-final-minimum.png");
+        std::unique_ptr<juce::OutputStream> imageStream (imageFile.createOutputStream());
+        juce::PNGImageFormat png;
+        editorImagesSaved = editorImagesSaved && image.isValid() && imageStream != nullptr
+            && png.writeImageToStream (image, *imageStream);
+
+        for (int stage = 1; stage <= 2; ++stage)
+        {
+            auto* stageLabel = findNamedComponent (*editor, "keepTailsLabel" + juce::String (stage));
+            auto* stageSwitch = findNamedComponent (*editor, "keepTails" + juce::String (stage));
+            auto* stageScatter = dynamic_cast<juce::Slider*> (
+                findNamedComponent (*editor, "dynamicControl" + juce::String (stage) + "3"));
+            if (stageLabel == nullptr || stageSwitch == nullptr || stageScatter == nullptr
+                || stageLabel->getName() != "keepTailsLabel" + juce::String (stage))
+            {
+                tailsLayoutCorrect = false;
+                continue;
+            }
+            const auto labelArea = editor->getLocalArea (stageLabel, stageLabel->getLocalBounds());
+            const auto switchArea = editor->getLocalArea (stageSwitch, stageSwitch->getLocalBounds());
+            const auto scatterArea = editor->getLocalArea (stageScatter, stageScatter->getLocalBounds());
+            const auto switchThumbX = renderedColourCentreX (image, switchArea,
+                juce::Colour (0xfff2f3f4));
+            const auto scatterThumbX = renderedColourCentreX (image, scatterArea,
+                juce::Colour (0xffe1e4e8));
+            const auto textRight = renderedRightmostBrightPixel (image, labelArea);
+            const auto switchWidth = juce::jmax (32, juce::roundToInt (48.0f * 0.6f));
+            const auto trackLeft = static_cast<double> (switchArea.getX() + switchArea.getWidth())
+                - 2.0 * 0.6 - switchWidth;
+            const auto trackGap = trackLeft - static_cast<double> (textRight + 1);
+            const auto aligned = switchThumbX >= 0.0 && scatterThumbX >= 0.0
+                && std::abs (switchThumbX - scatterThumbX) <= 1.0;
+            const auto clear = textRight >= 0 && trackGap >= 1.0
+                && stageLabel->isVisible() && stageSwitch->isVisible();
+            tailsLayoutCorrect = tailsLayoutCorrect && aligned && clear;
+            if (! aligned || ! clear)
+                std::cout << "[INFO] Painted Keep Tails " << size.first << 'x' << size.second
+                          << " stage=" << stage << " switchThumb=" << switchThumbX
+                          << " scatterThumb=" << scatterThumbX << " textRight=" << textRight
+                          << " trackLeft=" << trackLeft << " gap=" << trackGap << '\n';
+        }
     }
     check (rangeCorrect, "Dynamic Window slider uses current legal endpoints and reaches small counts after Block Size changes");
-    check (tailsLayoutCorrect, "Keep Tails label is fully visible and Off thumb aligns with Scatter minimum at both editor sizes");
+    check (editorImagesSaved, "production editor snapshots are saved at default and minimum sizes");
+    check (tailsLayoutCorrect,
+           "painted Keep Tails Off thumb centres align within one pixel with visible label-to-track clearance in both panels and sizes");
 }
 
 bool renderWaveformReviewImage (const juce::File& file, const juce::String& outputName)
@@ -2869,6 +3186,281 @@ void runUniformTimingHarness()
         }
     }
 }
+
+void testBandFrequencyRangeAndSliderDoubleClickDefaults()
+{
+    const auto range = PkConvAudioProcessor::bandFrequencyRange();
+    check (std::abs (range.start - 50.0f) < 1.0e-6f
+           && std::abs (range.end - 12800.0f) < 1.0e-4f
+           && std::abs (range.convertFrom0to1 (0.5f) - 800.0f) < 1.0e-3f
+           && std::abs (range.convertTo0to1 (800.0f) - 0.5f) < 1.0e-6f,
+           "Band Freq parameter endpoints and geometric midpoint are 50 Hz, 800 Hz and 12.8 kHz");
+
+    PkConvAudioProcessor processor;
+    setRawParameter (processor, "blockSize", 4.0f); // 1K blocks
+    setRawParameter (processor, "conv1Mode", 1.0f);
+    setRawParameter (processor, "conv2Mode", 1.0f);
+    processor.prepareToPlay (44100.0, 64);
+    std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+    juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
+
+    auto* bandFreqOne = dynamic_cast<juce::Slider*> (
+        findNamedComponent (*editor, "sharedControl12"));
+    auto* bandFreqTwo = dynamic_cast<juce::Slider*> (
+        findNamedComponent (*editor, "sharedControl22"));
+    const auto bandUiCorrect = bandFreqOne != nullptr && bandFreqTwo != nullptr
+        && bandFreqOne->getMinimum() == 50.0 && bandFreqOne->getMaximum() == 12800.0
+        && std::abs (bandFreqOne->valueToProportionOfLength (50.0) - 0.0) < 1.0e-5
+        && std::abs (bandFreqOne->valueToProportionOfLength (12800.0) - 1.0) < 1.0e-5
+        && std::abs (bandFreqOne->valueToProportionOfLength (800.0) - 0.5) < 1.0e-5
+        && std::abs (bandFreqTwo->valueToProportionOfLength (50.0) - 0.0) < 1.0e-5
+        && std::abs (bandFreqTwo->valueToProportionOfLength (12800.0) - 1.0) < 1.0e-5
+        && std::abs (bandFreqTwo->valueToProportionOfLength (800.0) - 0.5) < 1.0e-5
+        && std::abs (bandFreqOne->getValue() - 1000.0) < 0.01
+        && std::abs (bandFreqTwo->getValue() - 1000.0) < 0.01;
+    check (bandUiCorrect,
+           "both Band Freq sliders use the 50 Hz–12.8 kHz log range, exact 800 Hz midpoint and 1 kHz default");
+
+    auto resetByDoubleClick = [&] (juce::Slider* slider, double changedValue,
+                                   double expectedDefault, const juce::String& parameterId,
+                                   const juce::String& label)
+    {
+        if (slider == nullptr || ! slider->isDoubleClickReturnEnabled() || ! slider->isEnabled())
+        {
+            std::cout << "[INFO] Double-click slider unavailable: " << label << '\n';
+            return false;
+        }
+        slider->setValue (changedValue, juce::sendNotificationSync);
+        const auto now = juce::Time::getCurrentTime();
+        juce::MouseEvent event (juce::Desktop::getInstance().getMainMouseSource(),
+            slider->getLocalBounds().getCentre().toFloat(), juce::ModifierKeys {},
+            juce::MouseInputSource::defaultPressure, 0.0f, 0.0f, 0.0f, 0.0f,
+            slider, slider, now, slider->getLocalBounds().getCentre().toFloat(), now, 2, false);
+        slider->mouseDoubleClick (event);
+        const auto* parameter = processor.parameters.getRawParameterValue (parameterId);
+        const auto passed = std::abs (slider->getValue() - expectedDefault) < 0.02
+            && parameter != nullptr && std::abs (parameter->load() - expectedDefault) < 0.02;
+        if (! passed)
+            std::cout << "[INFO] Double-click reset " << label << " value=" << slider->getValue()
+                      << " expected=" << expectedDefault << " parameter="
+                      << (parameter != nullptr ? parameter->load() : -999.0f)
+                      << " return=" << slider->getDoubleClickReturnValue() << '\n';
+        return passed;
+    };
+
+    auto* wetDry = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "wetDry"));
+    auto resetChecks = resetByDoubleClick (wetDry, 0.25, 1.0, "wetDry", "Wet/Dry");
+    const std::array<std::tuple<const char*, double, double>, 9> stageControls {{
+        { "sharedControl11", 0.2, 1.0 }, { "sharedControl12", 12000.0, 1000.0 },
+        { "sharedControl13", 24.0, 0.0 }, { "sharedControl14", 12.0, 0.0 },
+        { "sharedControl15", 4.0, 1.0 }, { "dynamicControl11", 20.0, 4.0 },
+        { "dynamicControl12", -2.0, 1.0 }, { "dynamicControl13", 0.8, 0.0 },
+        { "dynamicControl14", 45.0, 25.0 }
+    }};
+    for (int stage = 1; stage <= 2; ++stage)
+    for (const auto& [baseName, changed, expected] : stageControls)
+    {
+        auto name = juce::String (baseName);
+        name = name.substring (0, name.length() - 2) + juce::String (stage)
+            + name.getLastCharacters (1);
+        auto* slider = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, name));
+        const auto isShared = name.startsWith ("shared");
+        const auto id = juce::String ("conv") + juce::String (stage);
+        const auto controlNumber = name.getLastCharacters (1).getIntValue();
+        const std::array<juce::String, 5> sharedIds { "Decay", "BandFreq", "BandGain", "Pitch", "CompRatio" };
+        const std::array<juce::String, 4> dynamicIds { "WindowBlocks", "Speed", "Movement", "Overlap" };
+        const auto parameterId = id + (isShared
+            ? sharedIds[static_cast<size_t> (controlNumber - 1)]
+            : dynamicIds[static_cast<size_t> (controlNumber - 1)]);
+        resetChecks = resetByDoubleClick (slider, changed, expected, parameterId, name) && resetChecks;
+    }
+    check (resetChecks,
+           "double-click resets Dry/Wet and enabled stage sliders through their parameter update callbacks");
+
+    auto dispatchDoubleClick = [&] (juce::Slider* slider, double changedValue,
+                                    double expectedDefault, const juce::String& parameterId,
+                                    const juce::String& readoutName, bool onThumb)
+    {
+        if (slider == nullptr || ! slider->isEnabled())
+            return false;
+        slider->setValue (changedValue, juce::sendNotificationSync);
+        const auto x = onThumb ? slider->getPositionOfValue (changedValue)
+                               : static_cast<float> (slider->getWidth()) * 0.78f;
+        const auto localPosition = juce::Point<float> (x, static_cast<float> (slider->getHeight()) * 0.5f);
+        const auto localPoint = localPosition.roundToInt();
+        if (! slider->hitTest (localPoint.x, localPoint.y))
+        {
+            std::cout << "[INFO] Slider-local hit test missed " << slider->getName()
+                      << " at x=" << x << '\n';
+            return false;
+        }
+        const auto now = juce::Time::getCurrentTime();
+        auto sendClick = [&] (int clickCount)
+        {
+            juce::MouseEvent event (juce::Desktop::getInstance().getMainMouseSource(),
+                localPosition, juce::ModifierKeys {}, juce::MouseInputSource::defaultPressure,
+                0.0f, 0.0f, 0.0f, 0.0f, slider, slider, now,
+                localPosition, now, clickCount, false);
+            slider->mouseDown (event);
+            slider->mouseUp (event);
+            if (clickCount >= 2)
+                slider->mouseDoubleClick (event);
+        };
+        sendClick (1);
+        sendClick (2);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (40);
+        auto* readout = dynamic_cast<juce::Label*> (findNamedComponent (*editor, readoutName));
+        const auto* parameter = processor.parameters.getRawParameterValue (parameterId);
+        const auto control = readoutName.getLastCharacters (1).getIntValue();
+        const auto shared = readoutName.startsWith ("shared");
+        juce::String expectedText;
+        if (shared && control == 1) expectedText = juce::String (expectedDefault, 2);
+        else if (shared && control == 2) expectedText = "1.0 kHz";
+        else if (shared && control == 3) expectedText = "0 dB";
+        else if (shared && control == 4) expectedText = "+0 st";
+        else if (shared && control == 5) expectedText = "1:1";
+        else if (! shared && control == 1) expectedText = "4(0.09s)";
+        else if (! shared && control == 2)
+            expectedText = juce::String ("1.00") + juce::String::charToString (0x00d7);
+        else if (! shared && control == 3) expectedText = "0.00";
+        else if (! shared && control == 4) expectedText = "25%";
+        const auto passed = std::abs (slider->getValue() - expectedDefault) < 0.02
+            && parameter != nullptr && std::abs (parameter->load() - expectedDefault) < 0.02
+            && readout != nullptr && readout->getText() == expectedText;
+        if (! passed)
+            std::cout << "[INFO] Delivered reset " << slider->getName() << " thumb=" << onThumb
+                      << " value=" << slider->getValue() << " expected=" << expectedDefault
+                      << " parameter=" << (parameter != nullptr ? parameter->load() : -999.0f)
+                      << " readout=" << (readout != nullptr ? readout->getText() : "missing")
+                      << " expectedText=" << expectedText << '\n';
+        return passed;
+    };
+
+    auto deliveredEventsCorrect = true;
+    auto* wetDryDelivered = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "wetDry"));
+    for (const auto onThumb : { true, false })
+    {
+        if (wetDryDelivered == nullptr)
+        {
+            deliveredEventsCorrect = false;
+            break;
+        }
+        wetDryDelivered->setValue (0.25, juce::sendNotificationSync);
+        const auto x = onThumb ? wetDryDelivered->getPositionOfValue (0.25)
+                               : static_cast<float> (wetDryDelivered->getWidth()) * 0.78f;
+        const auto position = juce::Point<float> (x,
+            static_cast<float> (wetDryDelivered->getHeight()) * 0.5f);
+        const auto now = juce::Time::getCurrentTime();
+        for (int clickCount : { 1, 2 })
+        {
+            juce::MouseEvent event (juce::Desktop::getInstance().getMainMouseSource(), position,
+                juce::ModifierKeys {}, juce::MouseInputSource::defaultPressure, 0.0f, 0.0f,
+                0.0f, 0.0f, wetDryDelivered, wetDryDelivered, now, position, now,
+                clickCount, false);
+            wetDryDelivered->mouseDown (event);
+            wetDryDelivered->mouseUp (event);
+            if (clickCount == 2)
+                wetDryDelivered->mouseDoubleClick (event);
+        }
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (40);
+        const auto* wetParameter = processor.parameters.getRawParameterValue ("wetDry");
+        auto* wetReadout = dynamic_cast<juce::Label*> (findNamedComponent (*editor, "wetDryValue"));
+        deliveredEventsCorrect = deliveredEventsCorrect
+            && wetDryDelivered->getValue() > 0.99
+            && wetParameter != nullptr && wetParameter->load() > 0.99f
+            && wetReadout != nullptr && wetReadout->getText() == "100%";
+        if (! deliveredEventsCorrect)
+            std::cout << "[INFO] Delivered Wet/Dry reset thumb=" << onThumb
+                      << " slider=" << wetDryDelivered->getValue()
+                      << " parameter=" << (wetParameter != nullptr ? wetParameter->load() : -999.0f)
+                      << " readout=" << (wetReadout != nullptr ? wetReadout->getText() : "missing") << '\n';
+    }
+    if (wetDryDelivered != nullptr)
+    {
+        const auto sliderWidth = static_cast<float> (wetDryDelivered->getWidth());
+        const auto sliderHeight = static_cast<float> (wetDryDelivered->getHeight());
+        const auto start = juce::Point<float> (sliderWidth * 0.2f, sliderHeight * 0.5f);
+        const auto finish = juce::Point<float> (sliderWidth * 0.75f, sliderHeight * 0.5f);
+        const auto now = juce::Time::getCurrentTime();
+        juce::MouseEvent down (juce::Desktop::getInstance().getMainMouseSource(), start,
+            juce::ModifierKeys {}, juce::MouseInputSource::defaultPressure, 0.0f, 0.0f,
+            0.0f, 0.0f, wetDryDelivered, wetDryDelivered, now, start, now, 1, false);
+        juce::MouseEvent drag (juce::Desktop::getInstance().getMainMouseSource(), finish,
+            juce::ModifierKeys {}, juce::MouseInputSource::defaultPressure, 0.0f, 0.0f,
+            0.0f, 0.0f, wetDryDelivered, wetDryDelivered, now, start, now, 1, false);
+        juce::MouseEvent up (juce::Desktop::getInstance().getMainMouseSource(), finish,
+            juce::ModifierKeys {}, juce::MouseInputSource::defaultPressure, 0.0f, 0.0f,
+            0.0f, 0.0f, wetDryDelivered, wetDryDelivered, now, start, now, 1, false);
+        wetDryDelivered->mouseDown (down);
+        wetDryDelivered->mouseDrag (drag);
+        wetDryDelivered->mouseUp (up);
+        deliveredEventsCorrect = deliveredEventsCorrect && wetDryDelivered->getValue() > 0.65
+            && wetDryDelivered->getValue() < 0.85;
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (40);
+    }
+    for (int stage = 1; stage <= 2; ++stage)
+    for (const auto& [baseName, changed, expected] : stageControls)
+    {
+        auto name = juce::String (baseName);
+        name = name.substring (0, name.length() - 2) + juce::String (stage)
+            + name.getLastCharacters (1);
+        auto* slider = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, name));
+        const auto shared = name.startsWith ("shared");
+        const auto control = name.getLastCharacters (1).getIntValue();
+        const std::array<juce::String, 5> sharedIds { "Decay", "BandFreq", "BandGain", "Pitch", "CompRatio" };
+        const std::array<juce::String, 4> dynamicIds { "WindowBlocks", "Speed", "Movement", "Overlap" };
+        const auto parameterId = juce::String ("conv") + juce::String (stage)
+            + (shared ? sharedIds[static_cast<size_t> (control - 1)]
+                      : dynamicIds[static_cast<size_t> (control - 1)]);
+        const auto readoutName = juce::String (shared ? "sharedValue" : "dynamicValue")
+            + juce::String (stage) + juce::String (control);
+        deliveredEventsCorrect = dispatchDoubleClick (slider, changed, expected, parameterId,
+            readoutName, true) && deliveredEventsCorrect;
+        deliveredEventsCorrect = dispatchDoubleClick (slider, changed, expected, parameterId,
+            readoutName, false) && deliveredEventsCorrect;
+    }
+    check (deliveredEventsCorrect,
+           "synthetic slider-local thumb/track clicks reset enabled controls and survive timer refresh; Wet/Dry click and drag remain responsive");
+
+    PkConvAudioProcessor modeProcessor;
+    setRawParameter (modeProcessor, "blockSize", 6.0f);
+    setRawParameter (modeProcessor, "staticProcessing", 1.0f);
+    std::unique_ptr<juce::AudioProcessorEditor> modeEditor (modeProcessor.createEditor());
+    auto* dynamicOne = dynamic_cast<juce::Button*> (
+        findNamedComponent (*modeEditor, "convolutionType1Dynamic"));
+    auto* dynamicTwo = dynamic_cast<juce::Button*> (
+        findNamedComponent (*modeEditor, "convolutionType2Dynamic"));
+    auto* nonUniform = dynamic_cast<juce::Button*> (
+        findNamedComponent (*modeEditor, "staticProcessingNonUniform"));
+    const auto* processing = modeProcessor.parameters.getRawParameterValue ("staticProcessing");
+    const auto* blockSize = modeProcessor.parameters.getRawParameterValue ("blockSize");
+    auto modeSwitchCorrect = dynamicOne != nullptr && dynamicTwo != nullptr && nonUniform != nullptr
+        && processing != nullptr && blockSize != nullptr;
+    if (modeSwitchCorrect)
+    {
+        dynamicOne->setToggleState (true, juce::dontSendNotification);
+        dynamicOne->onClick();
+        modeSwitchCorrect = std::abs (processing->load()) < 0.001f
+            && std::abs (blockSize->load() - 6.0f) < 0.001f;
+        nonUniform->setToggleState (true, juce::dontSendNotification);
+        nonUniform->onClick();
+        modeSwitchCorrect = modeSwitchCorrect && std::abs (processing->load() - 1.0f) < 0.001f
+            && std::abs (blockSize->load() - 6.0f) < 0.001f;
+        dynamicTwo->setToggleState (true, juce::dontSendNotification);
+        dynamicTwo->onClick();
+        modeSwitchCorrect = modeSwitchCorrect && std::abs (processing->load()) < 0.001f
+            && std::abs (blockSize->load() - 6.0f) < 0.001f;
+        if (! modeSwitchCorrect)
+            std::cout << "[INFO] Dynamic entry state: staticProcessing=" << processing->load()
+                      << " blockSize=" << blockSize->load()
+                      << " stage1Mode=" << modeProcessor.parameters.getRawParameterValue ("conv1Mode")->load()
+                      << " stage2Mode=" << modeProcessor.parameters.getRawParameterValue ("conv2Mode")->load()
+                      << " uniformButton=" << findNamedComponent (*modeEditor, "staticProcessingUniform")->getName()
+                      << '\n';
+    }
+    check (modeSwitchCorrect,
+           "entering Dynamic selects Uniform through the parameter path and keeps 4K while manual mode changes remain available");
+}
 }
 
 int main()
@@ -2891,7 +3483,11 @@ int main()
     testSilentKernelAndStateRoundTrip();
     testWaveformUsesDecodedFileLevel();
     testProcessedStaticKernelAndPreviewRepairs();
+    testPreselectedShapingOnFirstLoadAndCompRatioOutput();
+    testDecayOverlayUsesCurrentControlAcrossStaleDisplays();
+    testDecaySliderSweepWithEditorTimerAndAudition();
     testDynamicWindowSliderAndKeepTailsLayout();
+    testBandFrequencyRangeAndSliderDoubleClickDefaults();
     testWaveformScreenshotReferences();
     testIndependentStagesAndSerialConvolution();
     testDynamicDefaultsAndScanControls();

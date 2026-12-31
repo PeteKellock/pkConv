@@ -33,6 +33,7 @@ public:
         int channelCount = 0;
         double maxChannelEnergy = 0.0;
         std::shared_ptr<const WaveformData> waveform;
+        float decay = 1.0f;
     };
 
     PkConvAudioProcessor();
@@ -75,6 +76,9 @@ public:
     juce::String getLastLoadError() const;
     bool waitForKernelRequests (int timeoutMilliseconds);
     static juce::String dynamicParameterId (int stage, const juce::String& control);
+    static juce::NormalisableRange<float> bandFrequencyRange();
+    static float decayEnvelopeGain (float decay, int kernelSamples,
+                                    double sampleRate, int sampleIndex) noexcept;
     float getDspLoad() const noexcept { return dspLoadPercent.load (std::memory_order_relaxed); }
     double getActiveSampleRateForUI() const noexcept
     { return activeSampleRateForUI.load (std::memory_order_relaxed); }
@@ -97,6 +101,10 @@ private:
         double sampleRate = 0.0;
         double maxChannelEnergy = 0.0;
         float previewBasePeak = 0.0f;
+        int processedPitch = 0;
+        float processedBandFrequency = 1000.0f;
+        float processedBandGain = 0.0f;
+        float processedDecay = 1.0f;
         std::shared_ptr<const WaveformData> displayWaveform;
         std::shared_ptr<const juce::AudioBuffer<float>> auditionAudio;
         double displaySampleRate = 0.0;
@@ -147,6 +155,10 @@ private:
     std::array<std::atomic<int>, 2> activeStaticBlockSizes {};
     std::array<std::atomic<int>, 2> preparedStaticBlockSizes {};
     std::array<std::atomic<bool>, 2> restoredDynamicWindowCounts {};
+    std::array<std::atomic<int>, 2> installedKernelPitch {};
+    std::array<std::atomic<float>, 2> installedKernelBandFrequency {};
+    std::array<std::atomic<float>, 2> installedKernelBandGain {};
+    std::array<std::atomic<float>, 2> installedKernelDecay {};
     std::array<std::vector<std::array<float, 2>>, 2> parallelLatencyDelays;
     std::array<std::size_t, 2> parallelLatencyDelayIndices {};
     std::array<std::atomic<double>, 2> auditionHome {};
