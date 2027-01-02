@@ -1080,24 +1080,128 @@ void testBandEqResponseOverlayCalibration()
         return std::log2 (upper / lower);
     };
     const auto narrowSmallWidth = widthOctaves (2.0f);
+    const auto narrowSmallCutWidth = widthOctaves (-2.0f);
     const auto mediumWidth = widthOctaves (15.0f);
+    const auto mediumCutWidth = widthOctaves (-15.0f);
     const auto maxBoostWidth = widthOctaves (30.0f);
     const auto maxCutWidth = widthOctaves (-30.0f);
     const auto qLow = PkConvAudioProcessor::bandEqQ (0.1f);
     const auto qMid = PkConvAudioProcessor::bandEqQ (15.0f);
     const auto qMax = PkConvAudioProcessor::bandEqQ (30.0f);
-    check (std::abs (qLow - 0.25f * std::pow (6.0f, 0.1f / 30.0f)) < 1.0e-5f
-           && std::abs (qMid - 0.25f * std::pow (6.0f, 0.5f)) < 1.0e-5f
-           && std::abs (qMax - 1.5f) < 1.0e-5f
+    const auto maxBoost = PkConvAudioProcessor::bandEqResponseDb (
+        800.0f, 800.0f, 30.0f, 44100.0);
+    const auto maxCut = PkConvAudioProcessor::bandEqResponseDb (
+        800.0f, 800.0f, -30.0f, 44100.0);
+    check (std::abs (qLow - 1.5f * std::pow (1.0f / 6.0f, 0.1f / 30.0f)) < 1.0e-5f
+           && std::abs (qMid - 1.5f * std::pow (1.0f / 6.0f, 0.5f)) < 1.0e-5f
+           && std::abs (qMax - 0.25f) < 1.0e-5f
            && std::abs (neutral) < 1.0e-4f && std::abs (boost - 18.0f) < 0.05f
            && std::abs (cut + 18.0f) < 0.05f
+           && std::abs (maxBoost - 30.0f) < 0.05f && std::abs (maxCut + 30.0f) < 0.05f
            && PkConvAudioProcessor::bandEqResponseDb (800.0f, 1000.0f, 18.0f, 44100.0) < boost
            && std::abs (lowRateCentre - 7840.0f) < 0.5f
-           && narrowSmallWidth > 3.0f && narrowSmallWidth < 5.5f
-           && mediumWidth > maxBoostWidth && mediumWidth < narrowSmallWidth
-           && maxBoostWidth > 0.7f && maxBoostWidth < 1.3f
+           && narrowSmallWidth > 0.7f && narrowSmallWidth < 1.3f
+           && std::abs (narrowSmallWidth - narrowSmallCutWidth) < 0.02f
+           && mediumWidth > narrowSmallWidth && mediumWidth < maxBoostWidth
+           && mediumCutWidth > narrowSmallCutWidth && mediumCutWidth < maxCutWidth
+           && std::abs (mediumWidth - mediumCutWidth) < 0.02f
+           && maxBoostWidth > 3.0f && maxBoostWidth < 5.0f
            && std::abs (maxBoostWidth - maxCutWidth) < 0.02f,
-           "EQ DSP/overlay share the new Q law, centre gain and low-rate frequency clamp");
+           "EQ DSP/overlay share the reversed Q law, centre gain and widening boost/cut responses");
+}
+
+void testDynamicProgressFractionalCursor()
+{
+    constexpr double sampleRate = 44100.0;
+    bool allCasesAdvance = true;
+    for (int stage = 0; stage < 2; ++stage)
+    for (int keepTails = 0; keepTails < 2; ++keepTails)
+    {
+        PkConvAudioProcessor processor;
+        const auto control = [&] (const juce::String& name)
+        {
+            return PkConvAudioProcessor::dynamicParameterId (stage, name);
+        };
+        setRawParameter (processor, "blockSize", 0.0f); // 64-sample window
+        setRawParameter (processor, control ("Mode"), 1.0f);
+        setRawParameter (processor, control ("Window"), 1.0f);
+        setRawParameter (processor, control ("Speed"), 0.01f);
+        setRawParameter (processor, control ("Movement"), 0.0f);
+        setRawParameter (processor, control ("Overlap"), 0.0f);
+        setRawParameter (processor, control ("KeepTails"), static_cast<float> (keepTails));
+        processor.prepareToPlay (sampleRate, 64);
+        const auto file = writeAudioFile ("dynamic-progress-fractional-"
+            + juce::String (stage + 1) + "-" + juce::String (keepTails) + ".wav", false,
+            makeNoiseKernel (1, 1024), sampleRate);
+        processor.loadKernelFile (stage, file);
+        runUntil (processor, [&]
+        {
+            return processor.getKernelDisplayData (stage).filename == file.getFileName()
+                && processor.getDynamicKernelLength (stage) == 64;
+        });
+
+        juce::MidiBuffer midi;
+        const auto samplePositions = [&] (int blocks)
+        {
+            std::vector<int> positions;
+            positions.reserve (static_cast<size_t> (blocks));
+            for (int blockIndex = 0; blockIndex < blocks; ++blockIndex)
+            {
+                juce::AudioBuffer<float> block (2, 64);
+                block.clear();
+                processor.processBlock (block, midi);
+                positions.push_back (processor.getDynamicScanPosition (stage));
+                juce::Thread::sleep (1);
+            }
+            return positions;
+        };
+        const auto uniqueCount = [] (const std::vector<int>& positions)
+        {
+            auto unique = positions;
+            std::sort (unique.begin(), unique.end());
+            unique.erase (std::unique (unique.begin(), unique.end()), unique.end());
+            return static_cast<int> (unique.size());
+        };
+        const auto hasDirection = [] (const std::vector<int>& positions, int direction)
+        {
+            for (size_t index = 1; index < positions.size(); ++index)
+                if (direction * (positions[index] - positions[index - 1]) > 0)
+                    return true;
+            return false;
+        };
+        const auto lowPositive = samplePositions (120);
+        const auto positiveMoves = hasDirection (lowPositive, 1)
+            && uniqueCount (lowPositive) >= 4;
+        setRawParameter (processor, control ("Speed"), 0.0f);
+        (void) samplePositions (20); // allow the accepted Progress edit and any current install to settle
+        const auto stationaryStart = processor.getDynamicScanPosition (stage);
+        const auto stationary = samplePositions (30);
+        const auto holdsAtZero = std::all_of (stationary.begin(), stationary.end(),
+            [stationaryStart] (int position) { return position == stationaryStart; });
+        setRawParameter (processor, control ("Speed"), -0.01f);
+        const auto lowNegative = samplePositions (120);
+        const auto negativeMoves = hasDirection (lowNegative, -1) && uniqueCount (lowNegative) >= 4;
+        setRawParameter (processor, control ("Speed"), 0.01f);
+        const auto resumedPositive = samplePositions (120);
+        const auto positiveResumes = hasDirection (resumedPositive, 1);
+        setRawParameter (processor, control ("Speed"), 4.0f);
+        const auto positiveWrap = samplePositions (80);
+        const auto positiveWraps = hasDirection (positiveWrap, -1);
+        setRawParameter (processor, control ("Speed"), -4.0f);
+        const auto negativeWrap = samplePositions (80);
+        const auto negativeWraps = hasDirection (negativeWrap, 1);
+        const auto remainsDynamic = std::abs (processor.parameters.getRawParameterValue (
+            control ("Mode"))->load() - 1.0f) < 1.0e-5f;
+        std::cout << "[INFO] Dynamic Progress stage=" << stage + 1
+                  << " KeepTails=" << keepTails << " low+ unique=" << uniqueCount (lowPositive)
+                  << " low- unique=" << uniqueCount (lowNegative)
+                  << " zero-held=" << holdsAtZero << " wraps(+/-)=" << positiveWraps
+                  << '/' << negativeWraps << '\n';
+        allCasesAdvance = allCasesAdvance && positiveMoves && holdsAtZero && negativeMoves
+            && positiveResumes && positiveWraps && negativeWraps && remainsDynamic;
+    }
+    check (allCasesAdvance,
+           "Dynamic Progress holds at zero, scans at low signed speeds, reverses and wraps without leaving Dynamic for both stages and Keep Tails states");
 }
 
 void testEqAnnotationExtremeEditorRenders()
@@ -3979,6 +4083,19 @@ int main()
     juce::ScopedJuceInitialiser_GUI initialiseJuce;
     std::cout << std::unitbuf;
     std::cout << "pkConv processor checks\n";
+    if (juce::SystemStats::getEnvironmentVariable ("PKCONV_PROGRESS_ONLY", {}).isNotEmpty())
+    {
+        testDynamicProgressFractionalCursor();
+        std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
+        return failures == 0 ? 0 : 1;
+    }
+    if (juce::SystemStats::getEnvironmentVariable ("PKCONV_EQ_ONLY", {}).isNotEmpty())
+    {
+        testBandEqResponseOverlayCalibration();
+        testEqAnnotationExtremeEditorRenders();
+        std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
+        return failures == 0 ? 0 : 1;
+    }
     if (juce::SystemStats::getEnvironmentVariable ("PKCONV_PITCH_ONLY", {}).isNotEmpty())
     {
         testPitchReconstructionQualityAcrossRange();
@@ -4038,6 +4155,7 @@ int main()
     testDirectStaticBlockSizeSwitchDuringPlayback();
     testStaticProcessingModeSwitchAndSliderRetain();
     testDynamicBothStagesFiniteAndStateRoundTrip();
+    testDynamicProgressFractionalCursor();
     testDynamicHeldFilterDoesNotDip();
     testDynamicLevelAndWindowLength();
     testDynamicLatestControlAndDspMeter();

@@ -705,7 +705,7 @@ void KernelWaveform::paint (juce::Graphics& g)
             }
             else
                 frequencyLabel = juce::String (juce::roundToInt (centre)) + "Hz";
-            const auto font = uiFont (27.0f, true);
+            const auto font = uiFont (27.0f * 0.85f, false);
             const auto frequencyLabelHeight = font.getHeight() + ui (2.0f);
             const auto labelWidth = juce::GlyphArrangement::getStringWidth (font, frequencyLabel)
                 + ui (4.0f);

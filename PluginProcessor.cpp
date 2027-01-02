@@ -576,7 +576,7 @@ PeakingBiquadCoefficients makePeakingBiquad (double frequency, double gainDb,
     const auto validRate = juce::jmax (1.0, sampleRate);
     const auto centre = juce::jlimit (50.0, juce::jmax (50.0,
         juce::jmin (12800.0, validRate * 0.49)), frequency);
-    const auto q = 0.25 * std::pow (6.0, std::abs (gainDb) / 30.0);
+    const auto q = 1.5 * std::pow (1.0 / 6.0, std::abs (gainDb) / 30.0);
     const auto amplitude = std::pow (10.0, gainDb / 40.0);
     const auto omega = juce::MathConstants<double>::twoPi * centre / validRate;
     const auto alpha = std::sin (omega) / (2.0 * q);
@@ -765,7 +765,7 @@ float PkConvAudioProcessor::effectiveBandFrequency (float centreFrequency,
 
 float PkConvAudioProcessor::bandEqQ (float gainDb) noexcept
 {
-    return static_cast<float> (0.25 * std::pow (6.0,
+    return static_cast<float> (1.5 * std::pow (1.0 / 6.0,
         std::abs (static_cast<double> (gainDb)) / 30.0));
 }
 
@@ -1698,6 +1698,15 @@ private:
                 && ! modeChanged && ! kernelChanged && ! refresh && ! controlsChanged
                 && ! state.processedPresentationPending)
             {
+                state.cursorSample += static_cast<double> (speed)
+                    * static_cast<double> (windowFrames) / 100.0;
+                if (span > 0)
+                {
+                    state.cursorSample = std::fmod (state.cursorSample,
+                        static_cast<double> (span));
+                    if (state.cursorSample < 0.0)
+                        state.cursorSample += span;
+                }
                 state.nextSnapshotClock = currentClock + static_cast<std::uint64_t> (
                     keepTails ? hopFrames : windowFrames);
                 continue;
@@ -1778,7 +1787,8 @@ private:
             state.lastStart = start;
             state.lastPreparedWindow = windowCount;
             state.lastPreparedPitch = pitch;
-            state.cursorSample += static_cast<double> (speed) * static_cast<double> (windowFrames) / 100.0;
+            state.cursorSample += static_cast<double> (speed)
+                * static_cast<double> (windowFrames) / 100.0;
             if (span > 0)
             {
                 state.cursorSample = std::fmod (state.cursorSample, static_cast<double> (span));
