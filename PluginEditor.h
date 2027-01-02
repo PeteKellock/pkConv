@@ -77,6 +77,7 @@ public:
     KernelWaveform (juce::String titleIn, int stageIn, PkConvAudioProcessor& processorIn);
     void setData (PkConvAudioProcessor::KernelDisplayData dataIn, juce::String loadErrorIn);
     void setDecay (float decayValue);
+    void setBandEq (float centreFrequency, float gainDb);
     float getDecay() const noexcept { return decay; }
     void paint (juce::Graphics& graphics) override;
     void resized() override;
@@ -87,9 +88,18 @@ private:
     juce::String loadError;
     PkConvAudioProcessor::KernelDisplayData data;
     float decay = 1.0f;
+    float bandCentreFrequency = 1000.0f;
+    float bandGainDb = 0.0f;
     int stage = 0;
     PkConvAudioProcessor& processor;
     KernelAuditionButton auditionButton;
+};
+
+class SliderTouchListener final : public juce::MouseListener
+{
+public:
+    std::function<void (juce::Slider*)> onSliderTouched;
+    void mouseDown (const juce::MouseEvent& event) override;
 };
 
 class PkConvAudioProcessorEditor final : public juce::AudioProcessorEditor,
@@ -103,6 +113,7 @@ public:
 
 private:
     void timerCallback() override;
+    bool keyPressed (const juce::KeyPress& key) override;
     void showKernelChooser (int stage);
     void updateStageDisplay (int stage);
     void updateDynamicControls (int stage);
@@ -156,5 +167,7 @@ private:
     std::array<std::unique_ptr<juce::FileChooser>, 2> fileChoosers;
     juce::String lastShownError;
     bool syncingDynamicControls = false;
+    juce::Slider* lastTouchedSlider = nullptr;
+    SliderTouchListener sliderTouchListener;
 };
 

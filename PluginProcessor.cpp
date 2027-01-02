@@ -26,7 +26,7 @@ constexpr double dynamicOutputCrossfadeSeconds = 0.010;
 constexpr double limiterLookAheadSeconds = 0.005;
 constexpr float limiterSoftThreshold = 0.85f;
 constexpr double limiterReleaseSeconds = 0.05;
-constexpr double dynamicControlSettleSeconds = 0.04;
+constexpr double dynamicControlSettleSeconds = 0.005;
 
 // The last Non-Uniform section has enough time before its output is due to
 // spread its partition products over several audio-sample quanta.
@@ -214,7 +214,8 @@ class SlicedUniformConvolver
 public:
     static constexpr int chunkCount = 16;
 
-    SlicedUniformConvolver (int channelCount, int size, const juce::AudioBuffer<float>& kernel)
+    SlicedUniformConvolver (int channelCount, int size, const juce::AudioBuffer<float>& kernel,
+                            const std::function<bool()>& shouldCancel = {})
         : channels (juce::jlimit (1, 2, channelCount)), blockSize (size), fftSize (size * 2),
           partitionCount ((kernel.getNumSamples() + size - 1) / size),
           olderPartitionCount (juce::jmax (0, partitionCount - 1)),
@@ -232,6 +233,11 @@ public:
         for (int channel = 0; channel < channels; ++channel)
             for (int partition = 0; partition < partitionCount; ++partition)
             {
+                if (shouldCancel && shouldCancel())
+                {
+                    cancelled = true;
+                    return;
+                }
                 std::fill (fftInput.begin(), fftInput.end(), juce::dsp::Complex<float> {});
                 const auto start = partition * blockSize;
                 const auto count = juce::jmax (0, juce::jmin (blockSize, kernel.getNumSamples() - start));
@@ -244,6 +250,8 @@ public:
                 std::copy_n (fftOutput.data(), bins, destination);
             }
     }
+
+    bool wasCancelled() const noexcept { return cancelled; }
 
     void process (juce::AudioBuffer<float>& buffer, int offset, int numSamples) noexcept
     {
@@ -359,6 +367,7 @@ private:
     std::uint64_t absoluteSample = 0;
     std::uint64_t blockStart = 0;
     std::uint64_t outputStart = std::numeric_limits<std::uint64_t>::max();
+    bool cancelled = false;
 };
 
 int staticBlockSizeFromChoice (float choice) noexcept
@@ -427,20 +436,55 @@ juce::AudioBuffer<float> pitchShiftKernel (const juce::AudioBuffer<float>& sourc
 
     const auto ratio = std::pow (2.0, static_cast<double> (semitones) / 12.0);
     auto shortened = resampleKernel (source, sampleRate, sampleRate / ratio);
-    constexpr int fftSize = 2048;
-    constexpr int hop = fftSize / 4;
+    // A 512 point phase-vocoder frame with approximately 31% overlap keeps normalized
+    // reconstruction coverage while bounding long-kernel edit latency.
+    constexpr int fftSize = 512;
+    constexpr int synthesisHop = fftSize * 11 / 16;
     constexpr int bins = fftSize / 2 + 1;
+    const auto analysisHop = juce::jmax (1, juce::roundToInt (
+        static_cast<double> (synthesisHop) / ratio));
     const auto order = juce::roundToInt (std::log2 (fftSize));
     juce::dsp::FFT fft (order);
     juce::AudioBuffer<float> output (source.getNumChannels(), source.getNumSamples());
     output.clear();
     std::vector<float> weight (static_cast<size_t> (output.getNumSamples()), 0.0f);
+    std::vector<float> window (static_cast<size_t> (fftSize));
+    for (int sample = 0; sample < fftSize; ++sample)
+        window[static_cast<size_t> (sample)] = static_cast<float> (0.5 - 0.5 * std::cos (
+            juce::MathConstants<double>::twoPi * static_cast<double> (sample)
+                / static_cast<double> (fftSize)));
     std::vector<juce::dsp::Complex<float>> time (static_cast<size_t> (fftSize));
     std::vector<juce::dsp::Complex<float>> spectrum (static_cast<size_t> (fftSize));
     std::vector<double> previousPhase (static_cast<size_t> (bins));
     std::vector<double> phaseSum (static_cast<size_t> (bins));
-    const auto frameCount = juce::jmax (1, (shortened.getNumSamples() + hop - 1) / hop + 1);
-    const auto outputHop = static_cast<double> (hop) * ratio;
+    const auto frameCount = juce::jmax (1,
+        (shortened.getNumSamples() + analysisHop - 1) / analysisHop + 1);
+    std::vector<bool> transientFrame (static_cast<size_t> (frameCount), false);
+    const auto transientRms = [&] (int centre)
+    {
+        const auto first = juce::jlimit (0, shortened.getNumSamples(), centre - 64);
+        const auto last = juce::jlimit (first, shortened.getNumSamples(), centre + 64);
+        if (last <= first)
+            return 0.0;
+        double energy = 0.0;
+        int count = 0;
+        for (int channel = 0; channel < shortened.getNumChannels(); ++channel)
+            for (int sample = first; sample < last; ++sample)
+            {
+                const auto value = static_cast<double> (shortened.getSample (channel, sample));
+                energy += value * value;
+                ++count;
+            }
+        return count > 0 ? std::sqrt (energy / count) : 0.0;
+    };
+    auto previousRms = transientRms (0);
+    for (int frame = 1; frame < frameCount; ++frame)
+    {
+        const auto currentRms = transientRms (frame * analysisHop);
+        transientFrame[static_cast<size_t> (frame)] = currentRms > 1.0e-4
+            && currentRms > previousRms * 2.5;
+        previousRms = currentRms;
+    }
 
     for (int channel = 0; channel < source.getNumChannels(); ++channel)
     {
@@ -449,20 +493,19 @@ juce::AudioBuffer<float> pitchShiftKernel (const juce::AudioBuffer<float>& sourc
         auto phaseReady = false;
         for (int frame = 0; frame < frameCount; ++frame)
         {
-            const auto inputStart = frame * hop - fftSize / 2;
+            const auto inputStart = frame * analysisHop - fftSize / 2;
             std::fill (time.begin(), time.end(), juce::dsp::Complex<float> {});
             for (int i = 0; i < fftSize; ++i)
             {
                 const auto sourceIndex = inputStart + i;
                 if (sourceIndex < 0 || sourceIndex >= shortened.getNumSamples())
                     continue;
-                const auto window = 0.5 - 0.5 * std::cos (juce::MathConstants<double>::twoPi
-                    * static_cast<double> (i) / static_cast<double> (fftSize));
                 time[static_cast<size_t> (i)] = { static_cast<float> (
-                    shortened.getSample (channel, sourceIndex) * window), 0.0f };
+                    shortened.getSample (channel, sourceIndex)
+                        * window[static_cast<size_t> (i)]), 0.0f };
             }
             fft.perform (time.data(), spectrum.data(), false);
-            const auto outputStart = juce::roundToInt (static_cast<double> (frame) * outputHop)
+            const auto outputStart = frame * synthesisHop
                 - fftSize / 2;
             for (int bin = 0; bin < bins; ++bin)
             {
@@ -470,8 +513,8 @@ juce::AudioBuffer<float> pitchShiftKernel (const juce::AudioBuffer<float>& sourc
                 const auto magnitude = std::abs (value);
                 const auto phase = std::arg (value);
                 const auto expected = juce::MathConstants<double>::twoPi
-                    * static_cast<double> (bin * hop) / static_cast<double> (fftSize);
-                if (! phaseReady)
+                    * static_cast<double> (bin * analysisHop) / static_cast<double> (fftSize);
+                if (! phaseReady || transientFrame[static_cast<size_t> (frame)])
                     phaseSum[static_cast<size_t> (bin)] = phase;
                 else
                 {
@@ -480,13 +523,16 @@ juce::AudioBuffer<float> pitchShiftKernel (const juce::AudioBuffer<float>& sourc
                         (delta + juce::MathConstants<double>::pi)
                         / juce::MathConstants<double>::twoPi);
                     const auto trueFrequency = expected + delta;
-                    phaseSum[static_cast<size_t> (bin)] += trueFrequency * outputHop / hop;
+                    phaseSum[static_cast<size_t> (bin)] += trueFrequency * synthesisHop / analysisHop;
                 }
                 previousPhase[static_cast<size_t> (bin)] = phase;
                 spectrum[static_cast<size_t> (bin)] = std::polar (
                     magnitude, static_cast<float> (phaseSum[static_cast<size_t> (bin)]));
             }
             phaseReady = true;
+            spectrum[0] = { spectrum[0].real(), 0.0f };
+            spectrum[static_cast<size_t> (fftSize / 2)] = {
+                spectrum[static_cast<size_t> (fftSize / 2)].real(), 0.0f };
             for (int bin = 1; bin < fftSize / 2; ++bin)
                 spectrum[static_cast<size_t> (fftSize - bin)] =
                     std::conj (spectrum[static_cast<size_t> (bin)]);
@@ -496,53 +542,69 @@ juce::AudioBuffer<float> pitchShiftKernel (const juce::AudioBuffer<float>& sourc
                 const auto destination = outputStart + i;
                 if (destination < 0 || destination >= output.getNumSamples())
                     continue;
-                const auto window = 0.5 - 0.5 * std::cos (juce::MathConstants<double>::twoPi
-                    * static_cast<double> (i) / static_cast<double> (fftSize));
                 output.addSample (channel, destination,
-                    time[static_cast<size_t> (i)].real() * static_cast<float> (window));
+                    time[static_cast<size_t> (i)].real() * window[static_cast<size_t> (i)]);
                 if (channel == 0)
-                    weight[static_cast<size_t> (destination)] += static_cast<float> (window * window);
+                    weight[static_cast<size_t> (destination)] += window[static_cast<size_t> (i)]
+                        * window[static_cast<size_t> (i)];
             }
         }
     }
     for (int sample = 0; sample < output.getNumSamples(); ++sample)
     {
         const auto normalizer = weight[static_cast<size_t> (sample)];
-        if (normalizer > 1.0e-6f)
+        if (normalizer > 1.0e-4f)
             for (int channel = 0; channel < output.getNumChannels(); ++channel)
                 output.setSample (channel, sample, output.getSample (channel, sample) / normalizer);
     }
+    const auto sourceEnergy = maxChannelEnergy (source);
+    const auto shiftedEnergy = maxChannelEnergy (output);
+    if (sourceEnergy > nearSilentEnergyThreshold && shiftedEnergy > nearSilentEnergyThreshold)
+        output.applyGain (static_cast<float> (std::sqrt (sourceEnergy / shiftedEnergy)));
     return output;
 }
 
-juce::AudioBuffer<float> makeProcessedKernel (const juce::AudioBuffer<float>& source,
-                                               double sampleRate, int pitch,
-                                               float bandFrequency, float bandGainDb,
-                                               float decay)
+struct PeakingBiquadCoefficients
 {
-    auto result = pitchShiftKernel (source, pitch, sampleRate);
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0;
+    double a1 = 0.0, a2 = 0.0;
+};
+
+PeakingBiquadCoefficients makePeakingBiquad (double frequency, double gainDb,
+                                             double sampleRate)
+{
+    const auto validRate = juce::jmax (1.0, sampleRate);
+    const auto centre = juce::jlimit (50.0, juce::jmax (50.0,
+        juce::jmin (12800.0, validRate * 0.49)), frequency);
+    const auto q = 0.25 * std::pow (6.0, std::abs (gainDb) / 30.0);
+    const auto amplitude = std::pow (10.0, gainDb / 40.0);
+    const auto omega = juce::MathConstants<double>::twoPi * centre / validRate;
+    const auto alpha = std::sin (omega) / (2.0 * q);
+    const auto cosine = std::cos (omega);
+    const auto a0 = 1.0 + alpha / amplitude;
+    return { (1.0 + alpha * amplitude) / a0,
+             (-2.0 * cosine) / a0,
+             (1.0 - alpha * amplitude) / a0,
+             (-2.0 * cosine) / a0,
+             (1.0 - alpha / amplitude) / a0 };
+}
+
+juce::AudioBuffer<float> makePostPitchKernel (const juce::AudioBuffer<float>& pitched,
+                                               double sampleRate, float bandFrequency,
+                                               float bandGainDb, float decay)
+{
+    auto result = pitched;
     if (std::abs (bandGainDb) > 1.0e-5f && result.getNumSamples() > 0)
     {
-        const auto frequency = juce::jlimit (50.0, juce::jmin (12800.0, sampleRate * 0.49),
-                                             static_cast<double> (bandFrequency));
-        const auto q = 0.7 * std::pow (8.0 / 0.7, std::abs (bandGainDb) / 30.0);
-        const auto amplitude = std::pow (10.0, static_cast<double> (bandGainDb) / 40.0);
-        const auto omega = juce::MathConstants<double>::twoPi * frequency / sampleRate;
-        const auto alpha = std::sin (omega) / (2.0 * q);
-        const auto cosine = std::cos (omega);
-        const auto a0 = 1.0 + alpha / amplitude;
-        const auto b0 = (1.0 + alpha * amplitude) / a0;
-        const auto b1 = (-2.0 * cosine) / a0;
-        const auto b2 = (1.0 - alpha * amplitude) / a0;
-        const auto a1 = (-2.0 * cosine) / a0;
-        const auto a2 = (1.0 - alpha / amplitude) / a0;
+        const auto coefficients = makePeakingBiquad (bandFrequency, bandGainDb, sampleRate);
         for (int channel = 0; channel < result.getNumChannels(); ++channel)
         {
             double x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0;
             for (int sample = 0; sample < result.getNumSamples(); ++sample)
             {
                 const auto x = static_cast<double> (result.getSample (channel, sample));
-                const auto y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                const auto y = coefficients.b0 * x + coefficients.b1 * x1
+                    + coefficients.b2 * x2 - coefficients.a1 * y1 - coefficients.a2 * y2;
                 result.setSample (channel, sample, std::isfinite (y) ? static_cast<float> (y) : 0.0f);
                 x2 = x1; x1 = x; y2 = y1; y1 = y;
             }
@@ -562,6 +624,15 @@ juce::AudioBuffer<float> makeProcessedKernel (const juce::AudioBuffer<float>& so
     return result;
 }
 
+juce::AudioBuffer<float> makeProcessedKernel (const juce::AudioBuffer<float>& source,
+                                               double sampleRate, int pitch,
+                                               float bandFrequency, float bandGainDb,
+                                               float decay)
+{
+    return makePostPitchKernel (pitchShiftKernel (source, pitch, sampleRate),
+                                sampleRate, bandFrequency, bandGainDb, decay);
+}
+
 juce::AudioBuffer<float> makeDynamicKernel (const juce::AudioBuffer<float>& source,
                                              int start, int windowFrames)
 {
@@ -579,18 +650,49 @@ juce::AudioBuffer<float> makeDynamicKernel (const juce::AudioBuffer<float>& sour
 }
 
 std::shared_ptr<const PkConvAudioProcessor::WaveformData> makeWaveform (
-    const juce::AudioBuffer<float>& buffer)
+    const juce::AudioBuffer<float>& buffer, float displayGain = 1.0f)
 {
     if (buffer.getNumSamples() <= 0)
         return {};
 
     auto result = std::make_shared<PkConvAudioProcessor::WaveformData>();
 
+    // The editor cannot resolve millions of individual points. Preserve the
+    // full duration and transients while storing two extrema per time bucket.
+    constexpr size_t maximumBuckets = 32768;
+    constexpr size_t fullResolutionLimit = maximumBuckets * 2;
+    const auto sourceFrames = static_cast<size_t> (buffer.getNumSamples());
+    const auto bucketCount = sourceFrames <= fullResolutionLimit
+        ? sourceFrames : maximumBuckets;
+    result->sourceSampleCount = buffer.getNumSamples();
+
     for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
     {
         auto& wave = result->channels[static_cast<size_t> (channel)].samples;
         const auto* samples = buffer.getReadPointer (channel);
-        wave.assign (samples, samples + buffer.getNumSamples());
+        if (sourceFrames <= fullResolutionLimit)
+        {
+            wave.assign (samples, samples + buffer.getNumSamples());
+            if (std::abs (displayGain - 1.0f) > 1.0e-6f)
+                for (auto& value : wave)
+                    value *= displayGain;
+            continue;
+        }
+        wave.reserve (bucketCount * 2);
+        for (size_t bucket = 0; bucket < bucketCount; ++bucket)
+        {
+            const auto begin = bucket * sourceFrames / bucketCount;
+            const auto end = juce::jmax (begin + 1, (bucket + 1) * sourceFrames / bucketCount);
+            auto minimum = samples[begin];
+            auto maximum = minimum;
+            for (auto sample = begin + 1; sample < end; ++sample)
+            {
+                minimum = juce::jmin (minimum, samples[sample]);
+                maximum = juce::jmax (maximum, samples[sample]);
+            }
+            wave.push_back (maximum * displayGain);
+            wave.push_back (minimum * displayGain);
+        }
     }
 
     return result;
@@ -606,15 +708,11 @@ float maxAbsoluteSample (const juce::AudioBuffer<float>& buffer) noexcept
 }
 
 std::shared_ptr<const juce::AudioBuffer<float>> makeProcessedPreview (
-    const juce::AudioBuffer<float>& processed, float sourcePeak)
+    const juce::AudioBuffer<float>& processed)
 {
     if (processed.getNumSamples() <= 0 || processed.getNumChannels() <= 0)
         return {};
-    auto preview = std::make_shared<juce::AudioBuffer<float>> (processed);
-    const auto scale = sourcePeak > 1.0e-12f
-        ? juce::jlimit (0.0f, 256.0f, 0.35f / sourcePeak) : 1.0f;
-    preview->applyGain (scale);
-    return preview;
+    return std::make_shared<const juce::AudioBuffer<float>> (processed);
 }
 
 }
@@ -634,6 +732,59 @@ juce::NormalisableRange<float> PkConvAudioProcessor::bandFrequencyRange()
         {
             return juce::jlimit (start, end, std::round (value * 100.0f) / 100.0f);
         } };
+}
+
+namespace
+{
+juce::NormalisableRange<float> logarithmicCompRatioRange()
+{
+    return { 1.0f, 100.0f,
+        [] (float start, float end, float proportion)
+        {
+            return start * std::pow (end / start, juce::jlimit (0.0f, 1.0f, proportion));
+        },
+        [] (float start, float end, float value)
+        {
+            return std::log (juce::jlimit (start, end, value) / start) / std::log (end / start);
+        },
+        [] (float start, float end, float value)
+        {
+            return juce::jlimit (start, end, std::round (value * 100.0f) / 100.0f);
+        } };
+}
+}
+
+float PkConvAudioProcessor::effectiveBandFrequency (float centreFrequency,
+                                                     double sampleRate) noexcept
+{
+    const auto validRate = juce::jmax (1.0, sampleRate);
+    return static_cast<float> (juce::jlimit (50.0,
+        juce::jmax (50.0, juce::jmin (12800.0, validRate * 0.49)),
+        static_cast<double> (centreFrequency)));
+}
+
+float PkConvAudioProcessor::bandEqQ (float gainDb) noexcept
+{
+    return static_cast<float> (0.25 * std::pow (6.0,
+        std::abs (static_cast<double> (gainDb)) / 30.0));
+}
+
+float PkConvAudioProcessor::bandEqResponseDb (float frequency, float centreFrequency,
+                                               float gainDb, double sampleRate) noexcept
+{
+    if (std::abs (gainDb) < 1.0e-6f)
+        return 0.0f;
+    const auto validRate = juce::jmax (1.0, sampleRate);
+    const auto boundedFrequency = juce::jlimit (1.0, validRate * 0.499999,
+        static_cast<double> (frequency));
+    const auto coefficients = makePeakingBiquad (centreFrequency, gainDb, validRate);
+    const auto phase = juce::MathConstants<double>::twoPi * boundedFrequency / validRate;
+    const auto z1 = std::polar (1.0, -phase);
+    const auto z2 = z1 * z1;
+    const auto numerator = coefficients.b0 + coefficients.b1 * z1 + coefficients.b2 * z2;
+    const auto denominator = 1.0 + coefficients.a1 * z1 + coefficients.a2 * z2;
+    const auto magnitude = std::abs (numerator / denominator);
+    return static_cast<float> (20.0 * std::log10 (juce::jmax (1.0e-12, magnitude)));
 }
 
 float PkConvAudioProcessor::decayEnvelopeGain (float decay, int kernelSamples,
@@ -672,6 +823,7 @@ struct PkConvAudioProcessor::InstallPayload
     double sampleRate = 0.0;
     double maxChannelEnergy = 0.0;
     float previewBasePeak = 0.0f;
+    float auditionGain = 1.0f;
     int processedPitch = 0;
     float processedBandFrequency = 1000.0f;
     float processedBandGain = 0.0f;
@@ -688,6 +840,7 @@ struct PkConvAudioProcessor::InstallPayload
     bool retainPathOnClear = false;
     bool preservePath = false;
     bool warmedFromHistory = false;
+    bool shapingEdit = false;
     bool directStaticBlockSwitch = false;
     bool nonUniformStatic = false;
     bool dynamicKeepTails = false;
@@ -791,7 +944,12 @@ private:
         std::uint64_t kernelVersion = 0;
         std::uint32_t randomState = 0;
         std::chrono::steady_clock::time_point controlSettleTime {};
+        juce::AudioBuffer<float> pitchedKernel;
         juce::AudioBuffer<float> processedKernel;
+        bool processedPresentationPending = false;
+        std::uint64_t pitchedKernelVersion = 0;
+        int pitchedKernelPitch = std::numeric_limits<int>::min();
+        double pitchedKernelRate = 0.0;
         float decay = 1.0f, bandFrequency = 1000.0f, bandGain = 0.0f;
         float overlap = 25.0f, scatter = 0.0f;
         bool keepTails = false;
@@ -800,6 +958,8 @@ private:
     void drainRetired()
     {
         for (auto& retired : owner.retiredPayloads)
+            delete retired.exchange (nullptr, std::memory_order_acq_rel);
+        for (auto& retired : owner.retiredAuditionPreviews)
             delete retired.exchange (nullptr, std::memory_order_acq_rel);
     }
 
@@ -893,6 +1053,24 @@ private:
         return value != nullptr ? value->load (std::memory_order_relaxed) : 0.0f;
     }
 
+    void updateProcessedKernelCache (DynamicState& state,
+                                     const PkConvAudioProcessor::KernelSnapshot& source,
+                                     double hostRate, std::uint64_t sourceVersion, int pitch,
+                                     float bandFrequency, float bandGain, float decay)
+    {
+        if (state.pitchedKernelVersion != sourceVersion || state.pitchedKernelPitch != pitch
+            || std::abs (state.pitchedKernelRate - hostRate) > 0.01
+            || state.pitchedKernel.getNumSamples() != source.samples.getNumSamples())
+        {
+            state.pitchedKernel = pitchShiftKernel (source.samples, pitch, hostRate);
+            state.pitchedKernelVersion = sourceVersion;
+            state.pitchedKernelPitch = pitch;
+            state.pitchedKernelRate = hostRate;
+        }
+        state.processedKernel = makePostPitchKernel (state.pitchedKernel, hostRate,
+            bandFrequency, bandGain, decay);
+    }
+
     std::uint32_t nextRandom (DynamicState& state)
     {
         auto value = state.randomState;
@@ -950,7 +1128,8 @@ private:
         return true;
     }
 
-    bool prepareStaticEngines (InstallPayload& payload, double sampleRate, bool nonUniform)
+    bool prepareStaticEngines (InstallPayload& payload, double sampleRate, bool nonUniform,
+                               const std::function<bool()>& shouldCancel = {})
     {
         payload.nonUniformStatic = nonUniform;
         payload.staticLatencySamples = nonUniform ? 0 : payload.staticBlockSize;
@@ -959,7 +1138,9 @@ private:
             if (payload.staticBlockSize >= 512)
             {
                 payload.slicedUniformEngine = std::make_unique<SlicedUniformConvolver> (
-                    owner.activeChannels, payload.staticBlockSize, payload.samples);
+                    owner.activeChannels, payload.staticBlockSize, payload.samples, shouldCancel);
+                if (payload.slicedUniformEngine->wasCancelled())
+                    return false;
                 payload.samples.setSize (0, 0);
                 return true;
             }
@@ -980,6 +1161,8 @@ private:
         const auto kernelFrames = payload.samples.getNumSamples();
         for (size_t section = 0; section < nonUniformSectionStarts.size(); ++section)
         {
+            if (shouldCancel && shouldCancel())
+                return false;
             const auto start = nonUniformSectionStarts[section];
             const auto end = section + 1 < nonUniformSectionStarts.size()
                 ? juce::jmin (kernelFrames, nonUniformSectionStarts[section + 1]) : kernelFrames;
@@ -1019,7 +1202,10 @@ private:
             engine->prepare (spec);
             engine->reset();
             if (index == 0)
-                payload.staticLatencySamples = engine->getLatency();
+            {
+                const auto measuredLatency = engine->getLatency();
+                payload.staticLatencySamples = measuredLatency > 0 ? measuredLatency : blockSize;
+            }
 
             payload.sectionBuffers[index].setSize (owner.activeChannels, owner.maximumBlockSize,
                                                     false, false, true);
@@ -1081,7 +1267,9 @@ private:
                                        float sourcePeak)
     {
         payload.previewBasePeak = sourcePeak;
-        payload.auditionSamples = makeProcessedPreview (processed, sourcePeak);
+        payload.auditionGain = sourcePeak > 1.0e-12f
+            ? juce::jlimit (0.0f, 256.0f, 0.35f / sourcePeak) : 1.0f;
+        payload.auditionSamples = makeProcessedPreview (processed);
         payload.decodedFileDisplay.filename = payload.filename;
         payload.decodedFileDisplay.sampleRate = payload.sampleRate;
         payload.decodedFileDisplay.channelCount = processed.getNumChannels();
@@ -1089,28 +1277,53 @@ private:
             ? static_cast<double> (processed.getNumSamples()) / payload.sampleRate : 0.0;
         payload.decodedFileDisplay.maxChannelEnergy = payload.maxChannelEnergy;
         payload.decodedFileDisplay.decay = payload.processedDecay;
+        payload.decodedFileDisplay.pitch = payload.processedPitch;
+        payload.decodedFileDisplay.bandFrequency = payload.processedBandFrequency;
+        payload.decodedFileDisplay.bandGain = payload.processedBandGain;
         payload.decodedFileDisplay.waveform = makeWaveform (
-            payload.auditionSamples != nullptr ? *payload.auditionSamples : processed);
+            payload.auditionSamples != nullptr ? *payload.auditionSamples : processed,
+            payload.auditionGain);
         payload.hasDecodedFileDisplay = true;
     }
 
     void publishProcessedPresentation (const InstallPayload& payload)
     {
         const auto stage = static_cast<size_t> (payload.stage);
-        const std::lock_guard<std::mutex> lock (owner.snapshotMutex);
-        if (owner.kernelRequestVersions[stage].load (std::memory_order_acquire) != payload.requestVersion
-            || payload.clear)
-            return;
-        owner.snapshots[stage].auditionAudio = payload.auditionSamples;
-        owner.snapshots[stage].processedPitch = payload.processedPitch;
-        owner.snapshots[stage].processedBandFrequency = payload.processedBandFrequency;
-        owner.snapshots[stage].processedBandGain = payload.processedBandGain;
-        owner.snapshots[stage].processedDecay = payload.processedDecay;
+        {
+            const std::lock_guard<std::mutex> lock (owner.snapshotMutex);
+            if (owner.kernelRequestVersions[stage].load (std::memory_order_acquire)
+                    != payload.requestVersion || payload.clear)
+                return;
+            owner.snapshots[stage].auditionAudio = payload.auditionSamples;
+            owner.snapshots[stage].processedPitch = payload.processedPitch;
+            owner.snapshots[stage].processedBandFrequency = payload.processedBandFrequency;
+            owner.snapshots[stage].processedBandGain = payload.processedBandGain;
+            owner.snapshots[stage].processedDecay = payload.processedDecay;
+            owner.displayData[stage] = payload.decodedFileDisplay;
+        }
+
+        auto preview = std::make_unique<InstallPayload>();
+        preview->stage = payload.stage;
+        preview->auditionSamples = payload.auditionSamples;
+        preview->auditionGain = payload.auditionGain;
+        preview->processedPitch = payload.processedPitch;
+        preview->processedBandFrequency = payload.processedBandFrequency;
+        preview->processedBandGain = payload.processedBandGain;
+        preview->processedDecay = payload.processedDecay;
+        auto* rawPreview = preview.release();
+        if (auto* superseded = owner.pendingAuditionPreviews[stage].exchange (
+                rawPreview, std::memory_order_acq_rel))
+            delete superseded;
+    }
+
+    void markKernelPrepared (const InstallPayload& payload)
+    {
+        const auto stage = static_cast<size_t> (payload.stage);
         owner.installedKernelPitch[stage].store (payload.processedPitch, std::memory_order_release);
-        owner.installedKernelBandFrequency[stage].store (payload.processedBandFrequency, std::memory_order_release);
+        owner.installedKernelBandFrequency[stage].store (payload.processedBandFrequency,
+                                                          std::memory_order_release);
         owner.installedKernelBandGain[stage].store (payload.processedBandGain, std::memory_order_release);
         owner.installedKernelDecay[stage].store (payload.processedDecay, std::memory_order_release);
-        owner.displayData[stage] = payload.decodedFileDisplay;
     }
 
     std::shared_ptr<const juce::AudioBuffer<float>> makeAuditionSamples (
@@ -1130,7 +1343,8 @@ private:
     }
 
     bool makeStaticReplacement (int stage, const PkConvAudioProcessor::KernelSnapshot& source,
-                                int blockSize, bool nonUniform, bool directBlockSizeSwitch)
+                                int blockSize, bool nonUniform, bool directBlockSizeSwitch,
+                                bool shapingEdit)
     {
         if (source.samples.getNumSamples() == 0)
             return true;
@@ -1144,6 +1358,7 @@ private:
         payload->preservePath = true;
         payload->staticBlockSize = blockSize;
         payload->directStaticBlockSwitch = directBlockSizeSwitch;
+        payload->shapingEdit = shapingEdit;
         payload->maxChannelEnergy = source.maxChannelEnergy;
         payload->previewBasePeak = source.previewBasePeak > 0.0f
             ? source.previewBasePeak : maxAbsoluteSample (source.samples);
@@ -1159,12 +1374,46 @@ private:
         const auto bandFrequency = payload->processedBandFrequency;
         const auto bandGain = payload->processedBandGain;
         const auto decay = payload->processedDecay;
-        payload->samples = makeProcessedKernel (payload->samples, source.sampleRate,
-            pitch, bandFrequency, bandGain, decay);
+        auto& state = dynamicStates[static_cast<size_t> (stage)];
+        const auto sourceVersion = owner.snapshotVersions[static_cast<size_t> (stage)]
+                                       .load (std::memory_order_acquire);
+        updateProcessedKernelCache (state, source, source.sampleRate, sourceVersion,
+                                    pitch, bandFrequency, bandGain, decay);
+        payload->samples = state.processedKernel;
         prepareProcessedPresentation (*payload, payload->samples, payload->previewBasePeak);
-        if (! prepareStaticEngines (*payload, source.sampleRate, nonUniform))
+        const auto presentationStillCurrent = owner.kernelRequestVersions[static_cast<size_t> (stage)]
+                .load (std::memory_order_acquire) == payload->requestVersion
+            && juce::roundToInt (parameter (stage, "Mode")) == 0
+            && juce::roundToInt (parameter (stage, "Pitch")) == pitch
+            && std::abs (parameter (stage, "BandFreq") - bandFrequency) <= 0.01f
+            && std::abs (parameter (stage, "BandGain") - bandGain) <= 0.001f
+            && std::abs (parameter (stage, "Decay") - decay) <= 1.0e-5f;
+        if (! presentationStillCurrent)
             return false;
-        if (! directBlockSizeSwitch)
+        publishProcessedPresentation (*payload);
+        const auto engineStillCurrent = [&]
+        {
+            return owner.kernelRequestVersions[static_cast<size_t> (stage)].load (
+                       std::memory_order_acquire) == payload->requestVersion
+                && owner.snapshotVersions[static_cast<size_t> (stage)].load (
+                       std::memory_order_acquire) == sourceVersion
+                && juce::roundToInt (parameter (stage, "Mode")) == 0
+                && juce::roundToInt (parameter (stage, "Pitch")) == pitch
+                && std::abs (parameter (stage, "BandFreq") - bandFrequency) <= 0.01f
+                && std::abs (parameter (stage, "BandGain") - bandGain) <= 0.001f
+                && std::abs (parameter (stage, "Decay") - decay) <= 1.0e-5f
+                && (nonUniform || staticBlockSizeFromChoice (
+                    owner.parameters.getRawParameterValue ("blockSize")->load (
+                        std::memory_order_relaxed)) == blockSize)
+                && juce::roundToInt (owner.parameters.getRawParameterValue (
+                    "staticProcessing")->load (std::memory_order_relaxed)) == (nonUniform ? 1 : 0);
+        };
+        if (! prepareStaticEngines (*payload, source.sampleRate, nonUniform, engineStillCurrent))
+            return false;
+        // A kernel-shaping edit is allowed to cut the old wet tail. Replaying
+        // the full input history through a newly built 132-second kernel made
+        // these edits take many seconds without improving the requested edit.
+        if (! directBlockSizeSwitch && ! shapingEdit)
         {
             const auto historyFrames = juce::jmin (source.samples.getNumSamples(),
                 static_cast<int> (owner.inputHistory[static_cast<size_t> (stage)]->capacity));
@@ -1185,7 +1434,7 @@ private:
             || std::abs (parameter (stage, "BandGain") - bandGain) > 0.001f
             || std::abs (parameter (stage, "Decay") - decay) > 1.0e-5f)
             return false;
-        publishProcessedPresentation (*payload);
+        markKernelPrepared (*payload);
         publishDynamic (std::move (payload));
         return true;
     }
@@ -1323,7 +1572,7 @@ private:
                         snapshot = owner.snapshots[static_cast<size_t> (stage)];
                     }
                     if (! makeStaticReplacement (stage, snapshot, selectedBlockSize, nonUniformStatic,
-                                                 directBlockSizeSwitch))
+                                                 directBlockSizeSwitch, sharedKernelChanged))
                         state.staticBlockSize = -1;
                     else
                         state.staticBlockSize = selectedBlockSize;
@@ -1380,9 +1629,10 @@ private:
             const auto processedChanged = state.processedKernel.getNumSamples() == 0 || sharedKernelChanged;
             if (processedChanged)
             {
-                state.processedKernel = makeProcessedKernel (source.samples, hostRate, pitch,
-                                                              bandFrequency, bandGain, decay);
+                updateProcessedKernelCache (state, source, hostRate, version, pitch,
+                    bandFrequency, bandGain, decay);
                 state.kernelVersion = version;
+                state.processedPresentationPending = true;
             }
 
             if (modeChanged || kernelChanged || controlsChanged || selectedBlockSize != state.staticBlockSize)
@@ -1445,7 +1695,8 @@ private:
             const auto start = juce::jlimit (0, maximumStart, juce::roundToInt (wrapped));
 
             if (start == state.lastStart && windowCount == state.lastPreparedWindow
-                && ! modeChanged && ! kernelChanged && ! refresh && ! controlsChanged)
+                && ! modeChanged && ! kernelChanged && ! refresh && ! controlsChanged
+                && ! state.processedPresentationPending)
             {
                 state.nextSnapshotClock = currentClock + static_cast<std::uint64_t> (
                     keepTails ? hopFrames : windowFrames);
@@ -1475,8 +1726,24 @@ private:
             payload->processedBandFrequency = bandFrequency;
             payload->processedBandGain = bandGain;
             payload->processedDecay = decay;
-            if (processedChanged)
+            const auto publishPresentation = state.processedPresentationPending;
+            payload->shapingEdit = publishPresentation;
+            if (publishPresentation)
                 prepareProcessedPresentation (*payload, state.processedKernel, source.previewBasePeak);
+            if (juce::roundToInt (parameter (stage, "Mode")) != 1
+                || juce::roundToInt (parameter (stage, "Movement") * 1000.0f) != movement
+                || juce::roundToInt (parameter (stage, "Window")) != window
+                || juce::roundToInt (parameter (stage, "Pitch")) != pitch
+                || std::abs (parameter (stage, "Decay") - decay) > 1.0e-5f
+                || std::abs (parameter (stage, "BandFreq") - bandFrequency) > 0.01f
+                || std::abs (parameter (stage, "BandGain") - bandGain) > 0.001f
+                || owner.snapshotVersions[static_cast<size_t> (stage)].load (std::memory_order_acquire) != version)
+                continue;
+            if (publishPresentation)
+            {
+                publishProcessedPresentation (*payload);
+                state.processedPresentationPending = false;
+            }
             const juce::dsp::ProcessSpec spec { hostRate,
                 static_cast<juce::uint32> (owner.maximumBlockSize),
                 static_cast<juce::uint32> (owner.activeChannels) };
@@ -1506,8 +1773,7 @@ private:
                 || owner.settledKernelRequestVersions[static_cast<size_t> (stage)].load (std::memory_order_acquire)
                     != requestVersion)
                 continue;
-            if (processedChanged)
-                publishProcessedPresentation (*payload);
+            markKernelPrepared (*payload);
             publishDynamic (std::move (payload));
             state.lastStart = start;
             state.lastPreparedWindow = windowCount;
@@ -1696,18 +1962,8 @@ private:
             if (! payload->clear && payload->hasDecodedFileDisplay
                 && payload->decodedFileDisplay.waveform != nullptr)
             {
-                const auto& waveform = *payload->decodedFileDisplay.waveform;
-                const auto sourceFrames = waveform.channels[0].samples.size();
-                if (sourceFrames > 0 && sourceFrames <= static_cast<size_t> (maximumKernelFloatSamples))
-                {
-                    juce::AudioBuffer<float> original (payload->decodedFileDisplay.channelCount,
-                                                        static_cast<int> (sourceFrames));
-                    for (int channel = 0; channel < original.getNumChannels(); ++channel)
-                        original.copyFrom (channel, 0, waveform.channels[static_cast<size_t> (channel)].samples.data(),
-                                           original.getNumSamples());
-                    payload->auditionSamples = std::make_shared<const juce::AudioBuffer<float>> (
-                        resampleKernel (original, payload->decodedFileDisplay.sampleRate, hostRate));
-                }
+                payload->auditionSamples = std::make_shared<const juce::AudioBuffer<float>> (
+                    payload->samples);
             }
 
             if (owner.kernelRequestVersions[requestStage].load (std::memory_order_acquire)
@@ -1723,6 +1979,16 @@ private:
                     payload->processedPitch, payload->processedBandFrequency,
                     payload->processedBandGain, payload->processedDecay);
                 prepareProcessedPresentation (*payload, payload->samples, payload->previewBasePeak);
+                const auto shapingStillCurrent = juce::roundToInt (parameter (request.stage, "Pitch"))
+                        == payload->processedPitch
+                    && std::abs (parameter (request.stage, "BandFreq")
+                        - payload->processedBandFrequency) <= 0.01f
+                    && std::abs (parameter (request.stage, "BandGain")
+                        - payload->processedBandGain) <= 0.001f
+                    && std::abs (parameter (request.stage, "Decay")
+                        - payload->processedDecay) <= 1.0e-5f;
+                if (shapingStillCurrent)
+                    publishProcessedPresentation (*payload);
                 const auto isStatic = juce::roundToInt (parameter (request.stage, "Mode")) == 0;
                 const auto engineBlockSize = isStatic
                     ? staticBlockSizeFromChoice (owner.parameters.getRawParameterValue ("blockSize")->load (
@@ -1736,8 +2002,33 @@ private:
                     payload->staticBlockSize, std::memory_order_release);
                 if (isStatic)
                 {
-                    if (! prepareStaticEngines (*payload, hostRate, nonUniformStatic))
+                    const auto initialEngineStillCurrent = [&]
                     {
+                        return owner.kernelRequestVersions[requestStage].load (
+                                   std::memory_order_acquire) == request.requestVersion
+                            && juce::roundToInt (parameter (request.stage, "Mode")) == 0
+                            && juce::roundToInt (parameter (request.stage, "Pitch"))
+                                == payload->processedPitch
+                            && std::abs (parameter (request.stage, "BandFreq")
+                                - payload->processedBandFrequency) <= 0.01f
+                            && std::abs (parameter (request.stage, "BandGain")
+                                - payload->processedBandGain) <= 0.001f
+                            && std::abs (parameter (request.stage, "Decay")
+                                - payload->processedDecay) <= 1.0e-5f
+                            && (nonUniformStatic || staticBlockSizeFromChoice (
+                                owner.parameters.getRawParameterValue ("blockSize")->load (
+                                    std::memory_order_relaxed)) == engineBlockSize)
+                            && juce::roundToInt (owner.parameters.getRawParameterValue (
+                                "staticProcessing")->load (std::memory_order_relaxed))
+                                == (nonUniformStatic ? 1 : 0);
+                    };
+                    if (! prepareStaticEngines (*payload, hostRate, nonUniformStatic,
+                                                initialEngineStillCurrent))
+                    {
+                        if (owner.kernelRequestVersions[requestStage].load (
+                                std::memory_order_acquire) == request.requestVersion)
+                            owner.settledKernelRequestVersions[requestStage].store (
+                                request.requestVersion, std::memory_order_release);
                         owner.outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
                         return;
                     }
@@ -1765,7 +2056,7 @@ private:
                 return;
             }
             if (! payload->clear)
-                publishProcessedPresentation (*payload);
+                markKernelPrepared (*payload);
             auto* raw = payload.release();
             const auto stage = static_cast<size_t> (request.stage);
             if (auto* superseded = owner.pendingInstalls[stage].exchange (raw, std::memory_order_acq_rel))
@@ -1830,7 +2121,11 @@ PkConvAudioProcessor::PkConvAudioProcessor()
 {
     for (auto& pending : pendingInstalls)
         pending.store (nullptr, std::memory_order_relaxed);
+    for (auto& pending : pendingAuditionPreviews)
+        pending.store (nullptr, std::memory_order_relaxed);
     for (auto& retired : retiredPayloads)
+        retired.store (nullptr, std::memory_order_relaxed);
+    for (auto& retired : retiredAuditionPreviews)
         retired.store (nullptr, std::memory_order_relaxed);
     for (auto& position : activeDynamicStarts)
         position.store (-1, std::memory_order_relaxed);
@@ -1842,6 +2137,15 @@ PkConvAudioProcessor::PkConvAudioProcessor()
         installedKernelBandFrequency[stage].store (1000.0f, std::memory_order_relaxed);
         installedKernelBandGain[stage].store (0.0f, std::memory_order_relaxed);
         installedKernelDecay[stage].store (1.0f, std::memory_order_relaxed);
+        activeKernelPitch[stage].store (0, std::memory_order_relaxed);
+        activeKernelBandFrequency[stage].store (1000.0f, std::memory_order_relaxed);
+        activeKernelBandGain[stage].store (0.0f, std::memory_order_relaxed);
+        activeKernelDecay[stage].store (1.0f, std::memory_order_relaxed);
+        activeKernelShapeReadyAt[stage].store (0, std::memory_order_relaxed);
+        activeAuditionPitch[stage].store (0, std::memory_order_relaxed);
+        activeAuditionBandFrequency[stage].store (1000.0f, std::memory_order_relaxed);
+        activeAuditionBandGain[stage].store (0.0f, std::memory_order_relaxed);
+        activeAuditionDecay[stage].store (1.0f, std::memory_order_relaxed);
     }
     kernelWorker = std::make_unique<KernelWorker> (*this);
 }
@@ -1859,7 +2163,11 @@ PkConvAudioProcessor::~PkConvAudioProcessor()
         kernelWorker->stop();
     for (auto& pending : pendingInstalls)
         delete pending.exchange (nullptr, std::memory_order_acq_rel);
+    for (auto& pending : pendingAuditionPreviews)
+        delete pending.exchange (nullptr, std::memory_order_acq_rel);
     for (auto& retired : retiredPayloads)
+        delete retired.exchange (nullptr, std::memory_order_acq_rel);
+    for (auto& retired : retiredAuditionPreviews)
         delete retired.exchange (nullptr, std::memory_order_acq_rel);
     for (auto* deferred : deferredRetirement)
         delete deferred;
@@ -1867,6 +2175,10 @@ PkConvAudioProcessor::~PkConvAudioProcessor()
         delete active;
     for (auto* previous : previousEngines)
         delete previous;
+    for (auto* activePreview : activeAuditionPreviews)
+        delete activePreview;
+    for (auto* deferredPreview : deferredAuditionPreviewRetirement)
+        delete deferredPreview;
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout PkConvAudioProcessor::createParameterLayout()
@@ -1903,7 +2215,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout PkConvAudioProcessor::create
             juce::NormalisableRange<float> { -30.0f, 30.0f, 0.01f }, 0.0f));
         layout.add (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { prefix + "CompRatio", 1 }, prefix + " Comp Ratio",
-            juce::NormalisableRange<float> { 1.0f, 100.0f, 0.01f, 0.32f }, 1.0f));
+            logarithmicCompRatioRange(), 1.0f));
         layout.add (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { prefix + "WindowBlocks", 1 }, prefix + " Window Size",
             juce::NormalisableRange<float> { 1.0f, 999.0f, 1.0f }, 17.0f));
@@ -2029,6 +2341,32 @@ void PkConvAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
         for (auto& pending : pendingInstalls)
             if (pending.exchange (nullptr, std::memory_order_acq_rel) != nullptr)
                 outstandingRequests.fetch_sub (1, std::memory_order_relaxed);
+        for (auto& pending : pendingAuditionPreviews)
+            delete pending.exchange (nullptr, std::memory_order_acq_rel);
+        for (auto& retired : retiredAuditionPreviews)
+            delete retired.exchange (nullptr, std::memory_order_acq_rel);
+        for (auto*& preview : activeAuditionPreviews)
+        {
+            delete preview;
+            preview = nullptr;
+        }
+        for (auto*& preview : deferredAuditionPreviewRetirement)
+        {
+            delete preview;
+            preview = nullptr;
+        }
+        for (size_t stage = 0; stage < 2; ++stage)
+        {
+            activeKernelPitch[stage].store (0, std::memory_order_relaxed);
+            activeKernelBandFrequency[stage].store (1000.0f, std::memory_order_relaxed);
+            activeKernelBandGain[stage].store (0.0f, std::memory_order_relaxed);
+            activeKernelDecay[stage].store (1.0f, std::memory_order_relaxed);
+            activeKernelShapeReadyAt[stage].store (0, std::memory_order_relaxed);
+            activeAuditionPitch[stage].store (0, std::memory_order_relaxed);
+            activeAuditionBandFrequency[stage].store (1000.0f, std::memory_order_relaxed);
+            activeAuditionBandGain[stage].store (0.0f, std::memory_order_relaxed);
+            activeAuditionDecay[stage].store (1.0f, std::memory_order_relaxed);
+        }
         for (auto*& active : activeEngines)
         {
             delete active;
@@ -2157,12 +2495,12 @@ void PkConvAudioProcessor::renderAuditionBlock (juce::AudioBuffer<float>& buffer
         return;
 
     const auto renderStage = auditionStage;
-    auto* payload = activeEngines[static_cast<size_t> (renderStage)];
-    if (payload == nullptr || payload->auditionSamples == nullptr
-        || payload->auditionSamples->getNumSamples() <= 0)
+    auto* preview = activeAuditionPreviews[static_cast<size_t> (renderStage)];
+    if (preview == nullptr || preview->auditionSamples == nullptr
+        || preview->auditionSamples->getNumSamples() <= 0)
         return;
 
-    const auto& audition = *payload->auditionSamples;
+    const auto& audition = *preview->auditionSamples;
     const auto total = audition.getNumSamples();
     const auto count = audition.getNumChannels();
     auto position = auditionHead[static_cast<size_t> (renderStage)].load (std::memory_order_relaxed)
@@ -2203,10 +2541,10 @@ void PkConvAudioProcessor::renderAuditionBlock (juce::AudioBuffer<float>& buffer
         }
         const auto left0 = audition.getSample (0, frame);
         const auto left1 = audition.getSample (0, next);
-        const auto left = (left0 + fraction * (left1 - left0)) * gain;
+        const auto left = (left0 + fraction * (left1 - left0)) * gain * preview->auditionGain;
         const auto right0 = count > 1 ? audition.getSample (1, frame) : left0;
         const auto right1 = count > 1 ? audition.getSample (1, next) : left1;
-        const auto right = (right0 + fraction * (right1 - right0)) * gain;
+        const auto right = (right0 + fraction * (right1 - right0)) * gain * preview->auditionGain;
         buffer.setSample (0, offset + sample, left);
         if (channels > 1)
             buffer.setSample (1, offset + sample, right);
@@ -2228,6 +2566,32 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     for (int stage = 0; stage < 2; ++stage)
     {
         const auto index = static_cast<size_t> (stage);
+        if (deferredAuditionPreviewRetirement[index] != nullptr)
+        {
+            InstallPayload* expected = nullptr;
+            if (retiredAuditionPreviews[index].compare_exchange_strong (
+                    expected, deferredAuditionPreviewRetirement[index],
+                    std::memory_order_release, std::memory_order_relaxed))
+                deferredAuditionPreviewRetirement[index] = nullptr;
+        }
+        if (auto* newPreview = pendingAuditionPreviews[index].exchange (
+                nullptr, std::memory_order_acq_rel))
+        {
+            auto* oldPreview = activeAuditionPreviews[index];
+            activeAuditionPreviews[index] = newPreview;
+            activeAuditionPitch[index].store (newPreview->processedPitch, std::memory_order_release);
+            activeAuditionBandFrequency[index].store (newPreview->processedBandFrequency,
+                                                       std::memory_order_release);
+            activeAuditionBandGain[index].store (newPreview->processedBandGain, std::memory_order_release);
+            activeAuditionDecay[index].store (newPreview->processedDecay, std::memory_order_release);
+            if (oldPreview != nullptr)
+            {
+                InstallPayload* expected = nullptr;
+                if (! retiredAuditionPreviews[index].compare_exchange_strong (
+                        expected, oldPreview, std::memory_order_release, std::memory_order_relaxed))
+                    deferredAuditionPreviewRetirement[index] = oldPreview;
+            }
+        }
         auto*& deferred = deferredRetirement[static_cast<size_t> (stage)];
         if (deferred != nullptr)
         {
@@ -2247,6 +2611,32 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         {
             if (auto* payload = pendingInstalls[index].exchange (nullptr, std::memory_order_acq_rel))
             {
+                if (payload->clear)
+                {
+                    if (auto* pendingPreview = pendingAuditionPreviews[index].exchange (
+                            nullptr, std::memory_order_acq_rel))
+                    {
+                        InstallPayload* expectedPreview = nullptr;
+                        if (! retiredAuditionPreviews[index].compare_exchange_strong (
+                                expectedPreview, pendingPreview, std::memory_order_release,
+                                std::memory_order_relaxed))
+                            deferredAuditionPreviewRetirement[index] = pendingPreview;
+                    }
+                    auto* oldPreview = activeAuditionPreviews[index];
+                    activeAuditionPreviews[index] = nullptr;
+                    activeAuditionPitch[index].store (0, std::memory_order_release);
+                    activeAuditionBandFrequency[index].store (1000.0f, std::memory_order_release);
+                    activeAuditionBandGain[index].store (0.0f, std::memory_order_release);
+                    activeAuditionDecay[index].store (1.0f, std::memory_order_release);
+                    if (oldPreview != nullptr)
+                    {
+                        InstallPayload* expectedPreview = nullptr;
+                        if (! retiredAuditionPreviews[index].compare_exchange_strong (
+                                expectedPreview, oldPreview, std::memory_order_release,
+                                std::memory_order_relaxed))
+                            deferredAuditionPreviewRetirement[index] = oldPreview;
+                    }
+                }
                 if (payload->requestVersion != 0
                     && payload->requestVersion != kernelRequestVersions[index].load (std::memory_order_acquire))
                 {
@@ -2303,7 +2693,9 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                 transitionActive[index] = ! payload->directStaticBlockSwitch
                     && (! payload->dynamic || payload->dynamicFadeFrames > 0);
                 transitionProgress[index] = 0;
-                transitionLengths[index] = payload->dynamic
+                transitionLengths[index] = payload->shapingEdit
+                    ? juce::jmax (1, juce::roundToInt (currentSampleRate * 0.002))
+                    : payload->dynamic
                     ? previousEngines[index] != nullptr && previousEngines[index]->dynamic
                         ? payload->dynamicFadeFrames
                         : juce::jmax (1, juce::roundToInt (currentSampleRate * dynamicOutputCrossfadeSeconds))
@@ -2313,6 +2705,18 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                         ? juce::jmax (1, juce::roundToInt (currentSampleRate * dynamicOutputCrossfadeSeconds))
                         : kernelTransitionSamples
                     : 0;
+                activeKernelPitch[index].store (payload->clear ? 0 : payload->processedPitch,
+                                                std::memory_order_release);
+                activeKernelBandFrequency[index].store (payload->clear
+                    ? 1000.0f : payload->processedBandFrequency, std::memory_order_release);
+                activeKernelBandGain[index].store (payload->clear
+                    ? 0.0f : payload->processedBandGain, std::memory_order_release);
+                activeKernelDecay[index].store (payload->clear
+                    ? 1.0f : payload->processedDecay, std::memory_order_release);
+                activeKernelShapeReadyAt[index].store (
+                    processedSampleClock.load (std::memory_order_relaxed)
+                        + static_cast<std::uint64_t> (juce::jmax (0, transitionLengths[index])),
+                    std::memory_order_release);
                 if (payload->directStaticBlockSwitch && previousEngines[index] != nullptr)
                 {
                     retirePayloadFromAudioThread (stage, previousEngines[index]);
@@ -2363,8 +2767,9 @@ void PkConvAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         {
             auditionSeenCommand[i] = command;
             if (auditionRequested[i].load (std::memory_order_acquire)
-                && activeEngines[i] != nullptr && activeEngines[i]->auditionSamples != nullptr
-                && activeEngines[i]->auditionSamples->getNumSamples() > 0)
+                && activeAuditionPreviews[i] != nullptr
+                && activeAuditionPreviews[i]->auditionSamples != nullptr
+                && activeAuditionPreviews[i]->auditionSamples->getNumSamples() > 0)
             {
                 if (auditionStage >= 0 && auditionStage != stage)
                 {
@@ -2855,6 +3260,31 @@ PkConvAudioProcessor::KernelDisplayData PkConvAudioProcessor::getKernelDisplayDa
         return {};
     const std::lock_guard<std::mutex> lock (snapshotMutex);
     return displayData[static_cast<size_t> (stage)];
+}
+
+PkConvAudioProcessor::ActiveKernelShape PkConvAudioProcessor::getActiveKernelShape (int stage) const noexcept
+{
+    if (stage < 0 || stage > 1)
+        return {};
+    const auto index = static_cast<size_t> (stage);
+    const auto readyAt = activeKernelShapeReadyAt[index].load (std::memory_order_acquire);
+    const auto current = processedSampleClock.load (std::memory_order_acquire);
+    return { activeKernelPitch[index].load (std::memory_order_acquire),
+             activeKernelBandFrequency[index].load (std::memory_order_acquire),
+             activeKernelBandGain[index].load (std::memory_order_acquire),
+             activeKernelDecay[index].load (std::memory_order_acquire),
+             readyAt > current ? readyAt - current : 0 };
+}
+
+PkConvAudioProcessor::ActiveKernelShape PkConvAudioProcessor::getActiveAuditionKernelShape (int stage) const noexcept
+{
+    if (stage < 0 || stage > 1)
+        return {};
+    const auto index = static_cast<size_t> (stage);
+    return { activeAuditionPitch[index].load (std::memory_order_acquire),
+             activeAuditionBandFrequency[index].load (std::memory_order_acquire),
+             activeAuditionBandGain[index].load (std::memory_order_acquire),
+             activeAuditionDecay[index].load (std::memory_order_acquire), 0 };
 }
 
 juce::String PkConvAudioProcessor::getLastLoadError() const

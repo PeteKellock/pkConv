@@ -23,6 +23,7 @@ public:
     struct WaveformData
     {
         std::array<WaveformChannel, 2> channels;
+        int sourceSampleCount = 0;
     };
 
     struct KernelDisplayData
@@ -34,6 +35,18 @@ public:
         double maxChannelEnergy = 0.0;
         std::shared_ptr<const WaveformData> waveform;
         float decay = 1.0f;
+        int pitch = 0;
+        float bandFrequency = 1000.0f;
+        float bandGain = 0.0f;
+    };
+
+    struct ActiveKernelShape
+    {
+        int pitch = 0;
+        float bandFrequency = 1000.0f;
+        float bandGain = 0.0f;
+        float decay = 1.0f;
+        std::uint64_t transitionSamplesRemaining = 0;
     };
 
     PkConvAudioProcessor();
@@ -65,6 +78,8 @@ public:
     static bool isSupportedKernelFileExtension (const juce::File& file);
     void clearKernel (int stage);
     KernelDisplayData getKernelDisplayData (int stage) const;
+    ActiveKernelShape getActiveKernelShape (int stage) const noexcept;
+    ActiveKernelShape getActiveAuditionKernelShape (int stage) const noexcept;
     void setAuditionHome (int stage, double seconds) noexcept;
     void playAudition (int stage) noexcept;
     void pauseAudition (int stage) noexcept;
@@ -79,6 +94,10 @@ public:
     static juce::NormalisableRange<float> bandFrequencyRange();
     static float decayEnvelopeGain (float decay, int kernelSamples,
                                     double sampleRate, int sampleIndex) noexcept;
+    static float effectiveBandFrequency (float centreFrequency, double sampleRate) noexcept;
+    static float bandEqQ (float gainDb) noexcept;
+    static float bandEqResponseDb (float frequency, float centreFrequency,
+                                   float gainDb, double sampleRate) noexcept;
     float getDspLoad() const noexcept { return dspLoadPercent.load (std::memory_order_relaxed); }
     double getActiveSampleRateForUI() const noexcept
     { return activeSampleRateForUI.load (std::memory_order_relaxed); }
@@ -136,6 +155,14 @@ private:
     std::array<std::atomic<InstallPayload*>, 2> pendingInstalls {};
     std::array<std::atomic<InstallPayload*>, 2> retiredPayloads {};
     std::array<InstallPayload*, 2> deferredRetirement {};
+    std::array<std::atomic<InstallPayload*>, 2> pendingAuditionPreviews {};
+    std::array<std::atomic<InstallPayload*>, 2> retiredAuditionPreviews {};
+    std::array<InstallPayload*, 2> deferredAuditionPreviewRetirement {};
+    std::array<InstallPayload*, 2> activeAuditionPreviews {};
+    std::array<std::atomic<int>, 2> activeAuditionPitch {};
+    std::array<std::atomic<float>, 2> activeAuditionBandFrequency {};
+    std::array<std::atomic<float>, 2> activeAuditionBandGain {};
+    std::array<std::atomic<float>, 2> activeAuditionDecay {};
     std::array<InstallPayload*, 2> activeEngines {};
     std::array<InstallPayload*, 2> previousEngines {};
     std::array<float, 2> compressorEnvelope {};
@@ -159,6 +186,11 @@ private:
     std::array<std::atomic<float>, 2> installedKernelBandFrequency {};
     std::array<std::atomic<float>, 2> installedKernelBandGain {};
     std::array<std::atomic<float>, 2> installedKernelDecay {};
+    std::array<std::atomic<int>, 2> activeKernelPitch {};
+    std::array<std::atomic<float>, 2> activeKernelBandFrequency {};
+    std::array<std::atomic<float>, 2> activeKernelBandGain {};
+    std::array<std::atomic<float>, 2> activeKernelDecay {};
+    std::array<std::atomic<std::uint64_t>, 2> activeKernelShapeReadyAt {};
     std::array<std::vector<std::array<float, 2>>, 2> parallelLatencyDelays;
     std::array<std::size_t, 2> parallelLatencyDelayIndices {};
     std::array<std::atomic<double>, 2> auditionHome {};

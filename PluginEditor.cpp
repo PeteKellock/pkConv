@@ -461,6 +461,19 @@ void KernelWaveform::setDecay (float decayValue)
     }
 }
 
+void KernelWaveform::setBandEq (float centreFrequency, float gainDb)
+{
+    centreFrequency = juce::jlimit (50.0f, 12800.0f, centreFrequency);
+    gainDb = juce::jlimit (-30.0f, 30.0f, gainDb);
+    if (std::abs (bandCentreFrequency - centreFrequency) > 0.005f
+        || std::abs (bandGainDb - gainDb) > 0.0005f)
+    {
+        bandCentreFrequency = centreFrequency;
+        bandGainDb = gainDb;
+        repaint();
+    }
+}
+
 void KernelWaveform::paint (juce::Graphics& g)
 {
     auto bounds = getLocalBounds().toFloat();
@@ -632,7 +645,9 @@ void KernelWaveform::paint (juce::Graphics& g)
     if (data.waveform != nullptr && data.channelCount > 0
         && ! data.waveform->channels[0].samples.empty())
     {
-        const auto sampleCount = static_cast<int> (data.waveform->channels[0].samples.size());
+        const auto sampleCount = juce::jmax (1, data.waveform->sourceSampleCount > 0
+            ? data.waveform->sourceSampleCount
+            : juce::roundToInt (data.durationSeconds * data.sampleRate));
         const auto top = static_cast<float> (plot.getY()) + ui (3.0f);
         const auto bottom = static_cast<float> (plot.getBottom()) - ui (1.0f);
         juce::Path decayTrace;
@@ -650,8 +665,72 @@ void KernelWaveform::paint (juce::Graphics& g)
             else
                 decayTrace.lineTo (x, y);
         }
-        g.setColour (juce::Colour (0xffc4c9cf).withAlpha (0.9f));
+        g.setColour (juce::Colour (0xffbd9498).withAlpha (0.9f));
         g.strokePath (decayTrace, juce::PathStrokeType (ui (1.0f)));
+
+        if (std::abs (bandGainDb) > 0.0001f && data.sampleRate > 0.0)
+        {
+            constexpr auto minimumFrequency = 50.0f;
+            const auto maximumFrequency = PkConvAudioProcessor::effectiveBandFrequency (
+                12800.0f, data.sampleRate);
+            const auto centre = PkConvAudioProcessor::effectiveBandFrequency (
+                bandCentreFrequency, data.sampleRate);
+            const auto frequencySpan = std::log (maximumFrequency / minimumFrequency);
+            juce::Path eqTrace;
+            for (int column = 0; column < plotWidth; ++column)
+            {
+                const auto proportion = plotWidth <= 1 ? 0.0f
+                    : static_cast<float> (column) / static_cast<float> (plotWidth - 1);
+                const auto frequency = minimumFrequency * std::exp (
+                    frequencySpan * static_cast<double> (proportion));
+                const auto response = juce::jlimit (-30.0f, 30.0f,
+                    PkConvAudioProcessor::bandEqResponseDb (static_cast<float> (frequency),
+                        centre, bandGainDb, data.sampleRate));
+                const auto y = bottom - (bottom - top) * (response + 30.0f) / 60.0f;
+                const auto x = static_cast<float> (plot.getX() + column);
+                if (column == 0)
+                    eqTrace.startNewSubPath (x, y);
+                else
+                    eqTrace.lineTo (x, y);
+            }
+            g.setColour (juce::Colour (0xff91ae9b).withAlpha (0.9f));
+            g.strokePath (eqTrace, juce::PathStrokeType (ui (1.0f)));
+
+            juce::String frequencyLabel;
+            if (centre >= 1000.0f)
+            {
+                const auto kiloHertz = centre / 1000.0f;
+                frequencyLabel = juce::String (kiloHertz,
+                    std::abs (kiloHertz - std::round (kiloHertz)) < 0.05f ? 0 : 1) + "kHz";
+            }
+            else
+                frequencyLabel = juce::String (juce::roundToInt (centre)) + "Hz";
+            const auto font = uiFont (27.0f, true);
+            const auto frequencyLabelHeight = font.getHeight() + ui (2.0f);
+            const auto labelWidth = juce::GlyphArrangement::getStringWidth (font, frequencyLabel)
+                + ui (4.0f);
+            const auto centreX = static_cast<float> (plot.getX())
+                + (plotWidth <= 1 ? 0.0f : static_cast<float> (plotWidth - 1)
+                    * std::log (centre / minimumFrequency) / frequencySpan);
+            const auto responseAtCentre = PkConvAudioProcessor::bandEqResponseDb (
+                centre, centre, bandGainDb, data.sampleRate);
+            const auto responseY = bottom - (bottom - top)
+                * (juce::jlimit (-30.0f, 30.0f, responseAtCentre) + 30.0f) / 60.0f;
+            auto labelY = bandGainDb > 0.0f ? responseY - frequencyLabelHeight - ui (3.0f)
+                : responseY + ui (3.0f);
+            labelY = juce::jlimit (top + ui (18.0f),
+                bottom - frequencyLabelHeight - ui (3.0f), labelY);
+            auto labelX = centreX < static_cast<float> (plot.getCentreX())
+                ? centreX + ui (4.0f) : centreX - labelWidth - ui (4.0f);
+            labelX = juce::jlimit (static_cast<float> (plot.getX()) + ui (3.0f),
+                static_cast<float> (plot.getRight()) - labelWidth - ui (3.0f), labelX);
+            g.setFont (font);
+            g.setColour (juce::Colour (0xffffffff));
+            g.drawFittedText (frequencyLabel,
+                juce::Rectangle<int> (juce::roundToInt (labelX), juce::roundToInt (labelY),
+                    juce::roundToInt (labelWidth), juce::roundToInt (frequencyLabelHeight)),
+                juce::Justification::centred, 1);
+        }
     }
 
     const auto markerX = [&] (double seconds)
@@ -664,6 +743,14 @@ void KernelWaveform::paint (juce::Graphics& g)
     g.setColour (juce::Colours::white.withAlpha (0.9f));
     g.drawVerticalLine (markerX (processor.getAuditionHome (stage)), (float) plot.getY(), (float) plot.getBottom());
     auditionButton.setPlaying (processor.isAuditionPlaying (stage));
+}
+
+void SliderTouchListener::mouseDown (const juce::MouseEvent& event)
+{
+    auto* source = event.eventComponent;
+    if (auto* slider = dynamic_cast<juce::Slider*> (source); slider != nullptr && slider->isEnabled()
+        && onSliderTouched)
+        onSliderTouched (slider);
 }
 
 PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& processorIn)
@@ -807,7 +894,7 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
 
         }
         const std::array<juce::String, 5> leftNames { "Decay", "Band Freq", "Band Gain", "Pitch", "Comp Ratio" };
-        const std::array<juce::String, 4> rightNames { "Window size", "Progress", "Scatter", "Overlap" };
+        const std::array<juce::String, 4> rightNames { "Window Size", "Progress", "Scatter", "Overlap" };
         const std::array<juce::String, 5> leftIds { "Decay", "BandFreq", "BandGain", "Pitch", "CompRatio" };
         const std::array<juce::String, 4> rightIds { "Window", "Speed", "Movement", "Overlap" };
         for (int control = 0; control < 5; ++control)
@@ -865,7 +952,22 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
                                 } });
                         else if (control == 2) slider.setRange (-30.0, 30.0, 0.01);
                         else if (control == 3) slider.setRange (-24.0, 24.0, 1.0);
-                        else slider.setRange (1.0, 100.0, 0.01);
+                        else slider.setNormalisableRange ({ 1.0, 100.0,
+                            [] (double start, double end, double proportion)
+                            {
+                                return start * std::pow (end / start,
+                                    juce::jlimit (0.0, 1.0, proportion));
+                            },
+                            [] (double start, double end, double inputValue)
+                            {
+                                return std::log (juce::jlimit (start, end, inputValue) / start)
+                                    / std::log (end / start);
+                            },
+                            [] (double start, double end, double inputValue)
+                            {
+                                return juce::jlimit (start, end,
+                                    std::round (inputValue * 10.0) / 10.0);
+                            } });
                     }
                     else if (control == 0)
                         slider.setRange (1.0, static_cast<double> (maximumWindowCount()), 1.0);
@@ -896,6 +998,10 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
                                     waveforms[static_cast<size_t> (stage)]->setDecay (
                                         static_cast<float> (controlSliders[static_cast<size_t> (stage)]
                                             [actualIndex].getValue()));
+                                if (side == 0 && (control == 1 || control == 2))
+                                    waveforms[static_cast<size_t> (stage)]->setBandEq (
+                                        static_cast<float> (controlSliders[static_cast<size_t> (stage)][1].getValue()),
+                                        static_cast<float> (controlSliders[static_cast<size_t> (stage)][2].getValue()));
                             }
                         updateControlValueDisplay (stage, control + side * 5);
                         };
@@ -929,6 +1035,13 @@ PkConvAudioProcessorEditor::PkConvAudioProcessorEditor (PkConvAudioProcessor& pr
     setResizable (true, true);
     setResizeLimits (1080, 624, 1440, 840);
     setSize (1248, 660);
+    setWantsKeyboardFocus (true);
+    sliderTouchListener.onSliderTouched = [this] (juce::Slider* slider)
+    {
+        lastTouchedSlider = slider;
+        grabKeyboardFocus();
+    };
+    addMouseListener (&sliderTouchListener, true);
     updateStageDisplay (0);
     updateStageDisplay (1);
     startTimerHz (20);
@@ -938,6 +1051,43 @@ PkConvAudioProcessorEditor::~PkConvAudioProcessorEditor()
 {
     stopTimer();
     setLookAndFeel (nullptr);
+}
+
+bool PkConvAudioProcessorEditor::keyPressed (const juce::KeyPress& key)
+{
+    if (lastTouchedSlider == nullptr || ! lastTouchedSlider->isEnabled())
+        return false;
+
+    const auto keyCode = key.getKeyCode();
+    if (keyCode != juce::KeyPress::leftKey && keyCode != juce::KeyPress::rightKey)
+        return false;
+
+    auto step = 0.01;
+    const auto name = lastTouchedSlider->getName();
+    if (name == "wetDry")
+        step = 0.01;
+    else if (name.contains ("sharedControl"))
+    {
+        if (name.endsWith ("2"))
+            step = lastTouchedSlider->getValue() < 1000.0 ? 1.0 : 100.0;
+        else if (name.endsWith ("3")) step = 0.01;
+        else if (name.endsWith ("4")) step = 1.0;
+        else if (name.endsWith ("5")) step = 0.1;
+    }
+    else if (name.contains ("dynamicControl"))
+    {
+        if (name.endsWith ("1")) step = 1.0;
+        else if (name.endsWith ("2")) step = 0.01;
+        else if (name.endsWith ("3")) step = 0.01;
+        else if (name.endsWith ("4")) step = 1.0;
+    }
+
+    const auto direction = keyCode == juce::KeyPress::rightKey ? 1.0 : -1.0;
+    const auto current = std::round (lastTouchedSlider->getValue() / step) * step;
+    const auto target = juce::jlimit (lastTouchedSlider->getMinimum(),
+        lastTouchedSlider->getMaximum(), current + direction * step);
+    lastTouchedSlider->setValue (target, juce::sendNotificationSync);
+    return true;
 }
 
 void PkConvAudioProcessorEditor::paint (juce::Graphics& g)
@@ -1093,7 +1243,7 @@ void PkConvAudioProcessorEditor::resized()
                     const auto scatterThumbX = static_cast<float> (scatterSlider.getX())
                         + scatterSlider.getPositionOfValue (scatterSlider.getMinimum());
                     const auto switchX = juce::roundToInt (
-                        scatterThumbX - offThumbCentreInButton) + 2;
+                        scatterThumbX - offThumbCentreInButton) + 8;
                     tailsSwitch.setBounds (switchX, rowBounds.getY(), switchWidth + ui (4), switchHeight);
                     continue;
                 }
@@ -1221,6 +1371,13 @@ void PkConvAudioProcessorEditor::updateStageDisplay (int stage)
     if (const auto* decay = audioProcessor.parameters.getRawParameterValue (
             PkConvAudioProcessor::dynamicParameterId (stage, "Decay")))
         waveforms[index]->setDecay (decay->load (std::memory_order_acquire));
+    const auto* bandFreq = audioProcessor.parameters.getRawParameterValue (
+        PkConvAudioProcessor::dynamicParameterId (stage, "BandFreq"));
+    const auto* bandGain = audioProcessor.parameters.getRawParameterValue (
+        PkConvAudioProcessor::dynamicParameterId (stage, "BandGain"));
+    if (bandFreq != nullptr && bandGain != nullptr)
+        waveforms[index]->setBandEq (bandFreq->load (std::memory_order_acquire),
+                                     bandGain->load (std::memory_order_acquire));
     const auto font = filenameLabels[index].getFont();
     filenameLabels[index].setText (fitFilename (data.filename, font,
         static_cast<float> (filenameLabels[index].getWidth())), juce::dontSendNotification);
@@ -1334,22 +1491,21 @@ void PkConvAudioProcessorEditor::updateControlValueDisplay (int stage, int contr
     else if (control == 2 || control == 7)
     {
         const auto displayValue = control == 2 && std::abs (value) < 0.005 ? 0.0 : value;
-        text = juce::String (displayValue, control == 2 ? 0 : 2)
-            + (control == 2 ? " dB" : "");
+        text = juce::String (displayValue, 2) + (control == 2 ? " dB" : "");
     }
     else if (control == 3)
     {
         const auto pitch = juce::roundToInt (value);
         text = juce::String (pitch >= 0 ? "+" : "") + juce::String (pitch) + " st";
     }
-    else if (control == 4) text = juce::String (value, 0) + ":1";
+    else if (control == 4) text = juce::String (value, 1) + ":1";
     else if (control == 5)
     {
         const auto blockChoice = juce::roundToInt (audioProcessor.parameters.getRawParameterValue ("blockSize")->load());
         const std::array<int, 9> blocks { 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384 };
         const auto seconds = value * blocks[static_cast<size_t> (juce::jlimit (0, 8, blockChoice))]
             / juce::jmax (1.0, audioProcessor.getActiveSampleRateForUI());
-        text = juce::String (juce::roundToInt (value)) + "(" +
+        text = juce::String (juce::roundToInt (value)) + " (" +
             (seconds < 0.01 || seconds > 9.99 ? juce::String ("---") : juce::String (seconds, 2) + "s") + ")";
     }
     else if (control == 6) text = juce::String (value, 2) + "×";
@@ -1419,6 +1575,12 @@ void PkConvAudioProcessorEditor::timerCallback()
         if (const auto* decay = audioProcessor.parameters.getRawParameterValue (
                 PkConvAudioProcessor::dynamicParameterId (stage, "Decay")))
             waveforms[index]->setDecay (decay->load());
+        const auto* bandFreq = audioProcessor.parameters.getRawParameterValue (
+            PkConvAudioProcessor::dynamicParameterId (stage, "BandFreq"));
+        const auto* bandGain = audioProcessor.parameters.getRawParameterValue (
+            PkConvAudioProcessor::dynamicParameterId (stage, "BandGain"));
+        if (bandFreq != nullptr && bandGain != nullptr)
+            waveforms[index]->setBandEq (bandFreq->load(), bandGain->load());
         if (modeChanged)
             updateDynamicControls (stage);
     }

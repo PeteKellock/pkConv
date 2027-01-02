@@ -591,7 +591,10 @@ void testProcessedStaticKernelAndPreviewRepairs()
     runUntil (processor, [&]
     {
         const auto current = processor.getKernelDisplayData (0);
-        return current.waveform != nullptr && std::abs (peakOf (current) - peakOf (neutral)) > 0.02f;
+        const auto active = processor.getActiveKernelShape (0);
+        return current.waveform != nullptr && std::abs (peakOf (current) - peakOf (neutral)) > 0.02f
+            && std::abs (active.decay - 0.15f) < 1.0e-4f
+            && active.transitionSamplesRemaining == 0;
     });
     const auto decayed = processor.getKernelDisplayData (0);
     const auto decayedLate = decayed.waveform != nullptr
@@ -644,8 +647,17 @@ void testProcessedStaticKernelAndPreviewRepairs()
     nonUniform.prepareToPlay (rate, 256);
     setRawParameter (nonUniform, "staticProcessing", 1.0f);
     setRawParameter (nonUniform, "wetDry", 1.0f);
+    std::cout << "[INFO] Non-Uniform requested mode/static="
+              << nonUniform.parameters.getRawParameterValue ("conv1Mode")->load() << '/'
+              << nonUniform.parameters.getRawParameterValue ("staticProcessing")->load() << '\n';
     nonUniform.loadKernelFile (0, file);
-    runUntil (nonUniform, [&] { return nonUniform.getKernelDisplayData (0).filename == file.getFileName(); });
+    runUntil (nonUniform, [&]
+    {
+        return nonUniform.getKernelDisplayData (0).filename == file.getFileName()
+            && nonUniform.getPreparedStaticBlockSize (0) > 0;
+    }, 10000);
+    std::cout << "[INFO] Non-Uniform initial active block="
+              << nonUniform.getPreparedStaticBlockSize (0) << '\n';
     auto renderNonUniformLateTap = [&]
     {
         juce::MidiBuffer nonUniformMidi;
@@ -667,10 +679,16 @@ void testProcessedStaticKernelAndPreviewRepairs()
     runUntil (nonUniform, [&]
     {
         const auto current = nonUniform.getKernelDisplayData (0);
+        const auto active = nonUniform.getActiveKernelShape (0);
         return current.waveform != nullptr
-            && std::abs (current.waveform->channels[0].samples[3072]) < neutralLate * 0.2f;
+            && std::abs (current.waveform->channels[0].samples[3072]) < neutralLate * 0.2f
+            && std::abs (active.decay - 0.15f) < 1.0e-4f
+            && active.transitionSamplesRemaining == 0;
     });
     const auto nonUniformDecayedLate = renderNonUniformLateTap();
+    std::cout << "[INFO] Non-Uniform Decay wet tap=" << nonUniformNeutralLate << " -> "
+              << nonUniformDecayedLate << ", active decay="
+              << nonUniform.getActiveKernelShape (0).decay << '\n';
     check (nonUniformNeutralLate > 1.0e-5f && nonUniformDecayedLate < nonUniformNeutralLate * 0.2f,
            "Non-Uniform Static installs a live Decay change in the actual wet engine");
 }
@@ -739,7 +757,16 @@ void testPreselectedShapingOnFirstLoadAndCompRatioOutput()
         const auto impulseFile = writeAudioFile ("compression-impulse.wav", false,
             makeKernel (1, 256), sampleRate);
         processor.loadKernelFile (0, impulseFile);
-        runUntil (processor, [&] { return processor.getKernelDisplayData (0).filename == impulseFile.getFileName(); });
+        runUntil (processor, [&]
+        {
+            return processor.getKernelDisplayData (0).filename == impulseFile.getFileName()
+                && (mode == 2 ? processor.getDynamicKernelLength (0) > 0
+                              : processor.getPreparedStaticBlockSize (0) > 0);
+        });
+        if (ratio > 1.0f)
+            std::cout << "[INFO] Compressor mode=" << mode << " active static block="
+                      << processor.getPreparedStaticBlockSize (0) << ", dynamic length="
+                      << processor.getDynamicKernelLength (0) << '\n';
         juce::MidiBuffer midi;
         juce::AudioBuffer<float> block (2, 256);
         double sum = 0.0;
@@ -765,11 +792,367 @@ void testPreselectedShapingOnFirstLoadAndCompRatioOutput()
     {
         const auto uncompressed = measureSustainedWetRms (mode, 1.0f);
         const auto compressed = measureSustainedWetRms (mode, 100.0f);
+        std::cout << "[INFO] Compressor mode=" << mode << " RMS=" << uncompressed
+                  << " -> " << compressed << '\n';
         compressorWorks = compressorWorks && uncompressed > 0.2 && compressed > 0.0
             && compressed < uncompressed * 0.5;
     }
     check (compressorWorks,
            "Comp Ratio’s first non-unity edit reduces the measured wet output in Static Uniform, Static Non-Uniform and Dynamic");
+}
+
+void testKernelEditResponseUnderRealtimePacing()
+{
+    constexpr double sampleRate = 44100.0;
+    const auto file = writeAudioFile ("responsive-edits.wav", false,
+        makeNoiseKernel (1, 8192), sampleRate);
+    double worstDisplayMs = 0.0;
+    double worstAuditionMs = 0.0;
+    double worstWetReadyMs = 0.0;
+    bool allSettingsResponsive = true;
+    int testedSettings = 0;
+
+    for (int mode = 0; mode < 3; ++mode)
+    for (int stage = 0; stage < 2; ++stage)
+    for (int keepTails = 0; keepTails < (mode == 2 ? 2 : 1); ++keepTails)
+    {
+        PkConvAudioProcessor processor;
+        setRawParameter (processor, "pluginOn", 1.0f);
+        setRawParameter (processor, "blockSize", 4.0f); // 1K
+        setRawParameter (processor, "staticProcessing", mode == 1 ? 1.0f : 0.0f);
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (stage, "Mode"),
+                         mode == 2 ? 1.0f : 0.0f);
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (stage, "Window"), 4.0f);
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (stage, "Speed"), 0.0f);
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (stage, "Movement"), 0.0f);
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (stage, "Overlap"), 0.0f);
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (stage, "KeepTails"),
+                         static_cast<float> (keepTails));
+        processor.prepareToPlay (sampleRate, 64);
+        processor.loadKernelFile (stage, file);
+        runUntil (processor, [&]
+        {
+            return processor.getKernelDisplayData (stage).filename == file.getFileName();
+        });
+        processor.playAudition (stage);
+        auto auditionWasAudible = false;
+
+        auto pacedBlock = [&]
+        {
+            juce::AudioBuffer<float> block (2, 64);
+            block.clear();
+            juce::MidiBuffer midi;
+            processor.processBlock (block, midi);
+            for (int channel = 0; channel < block.getNumChannels(); ++channel)
+                for (int sample = 0; sample < block.getNumSamples(); ++sample)
+                    auditionWasAudible = auditionWasAudible
+                        || std::abs (block.getSample (channel, sample)) > 1.0e-5f;
+            juce::Thread::sleep (1);
+        };
+        for (int prime = 0; prime < 4; ++prime)
+            pacedBlock();
+        const std::array<std::pair<juce::String, float>, 4> edits {{
+            { "Decay", 0.37f }, { "BandFreq", 800.0f },
+            { "BandGain", 12.0f }, { "Pitch", 7.0f }
+        }};
+        for (const auto& edit : edits)
+        {
+            if (! processor.isAuditionPlaying (stage))
+                processor.playAudition (stage);
+            const auto& control = edit.first;
+            const auto target = edit.second;
+            setRawParameter (processor,
+                PkConvAudioProcessor::dynamicParameterId (stage, control), target);
+            const auto begin = std::chrono::steady_clock::now();
+            auto displayReady = [&]
+            {
+                const auto data = processor.getKernelDisplayData (stage);
+                if (control == "Decay") return std::abs (data.decay - target) < 1.0e-4f;
+                if (control == "BandFreq") return std::abs (data.bandFrequency - target) < 0.02f;
+                if (control == "BandGain") return std::abs (data.bandGain - target) < 0.002f;
+                return data.pitch == juce::roundToInt (target);
+            };
+            while (std::chrono::steady_clock::now() - begin < std::chrono::milliseconds (500)
+                   && ! displayReady())
+                pacedBlock();
+            const auto displayMs = std::chrono::duration<double, std::milli> (
+                std::chrono::steady_clock::now() - begin).count();
+            worstDisplayMs = juce::jmax (worstDisplayMs, displayMs);
+            allSettingsResponsive = allSettingsResponsive && displayReady() && displayMs <= 500.0;
+
+            const auto auditionReady = [&]
+            {
+                const auto active = processor.getActiveAuditionKernelShape (stage);
+                if (control == "Decay") return std::abs (active.decay - target) < 1.0e-4f;
+                if (control == "BandFreq") return std::abs (active.bandFrequency - target) < 0.02f;
+                if (control == "BandGain") return std::abs (active.bandGain - target) < 0.002f;
+                return active.pitch == juce::roundToInt (target);
+            };
+            while (std::chrono::steady_clock::now() - begin < std::chrono::milliseconds (500)
+                   && ! auditionReady())
+                pacedBlock();
+            const auto auditionMs = std::chrono::duration<double, std::milli> (
+                std::chrono::steady_clock::now() - begin).count();
+            worstAuditionMs = juce::jmax (worstAuditionMs, auditionMs);
+            allSettingsResponsive = allSettingsResponsive && auditionReady() && auditionMs <= 500.0;
+
+            auto wetReady = [&]
+            {
+                const auto active = processor.getActiveKernelShape (stage);
+                const auto matches = control == "Decay" ? std::abs (active.decay - target) < 1.0e-4f
+                    : control == "BandFreq" ? std::abs (active.bandFrequency - target) < 0.02f
+                    : control == "BandGain" ? std::abs (active.bandGain - target) < 0.002f
+                    : active.pitch == juce::roundToInt (target);
+                return matches && active.transitionSamplesRemaining == 0;
+            };
+            while (std::chrono::steady_clock::now() - begin < std::chrono::milliseconds (500)
+                   && ! wetReady())
+                pacedBlock();
+            const auto wetMs = std::chrono::duration<double, std::milli> (
+                std::chrono::steady_clock::now() - begin).count();
+            worstWetReadyMs = juce::jmax (worstWetReadyMs, wetMs);
+            allSettingsResponsive = allSettingsResponsive && wetReady() && wetMs <= 500.0;
+            ++testedSettings;
+        }
+        allSettingsResponsive = allSettingsResponsive && auditionWasAudible;
+    }
+
+    std::cout << "[INFO] Realtime-paced 44.1 kHz / 64 callback shape response across "
+              << testedSettings << " mode/stage/Keep Tails settings: worst display="
+              << worstDisplayMs << " ms, audition preview=" << worstAuditionMs
+              << " ms, wet-engine install+fade=" << worstWetReadyMs << " ms\n";
+    check (allSettingsResponsive,
+           "first Decay, Band Freq, Band Gain and Pitch edits reach the waveform and completed wet engine within 500 ms across Static Uniform, Static Non-Uniform, both stages and Dynamic Keep Tails positions");
+}
+
+void testPitchReconstructionQualityAcrossRange()
+{
+    constexpr double rate = 48000.0;
+    constexpr int frames = 48000;
+    juce::AudioBuffer<float> source (2, frames);
+    for (int sample = 0; sample < frames; ++sample)
+    {
+        const auto tone = 0.1f * std::sin (juce::MathConstants<float>::twoPi
+            * 750.0f * static_cast<float> (sample) / static_cast<float> (rate));
+        source.setSample (0, sample, tone);
+        source.setSample (1, sample, tone);
+    }
+    const auto file = writeAudioFile ("pitch-quality-tone.wav", false, source, rate);
+    const std::array<int, 5> semitones { 0, -24, -12, 12, 24 };
+    std::array<double, 5> rmsValues {};
+    std::array<double, 5> peaks {};
+    std::array<double, 5> joinVariationDb {};
+    std::array<int, 5> minimumJoinBlock {};
+    std::array<int, 5> maximumJoinBlock {};
+    bool toneAndLengthCorrect = true;
+    bool joinsStable = true;
+    bool stereoAligned = true;
+    for (size_t index = 0; index < semitones.size(); ++index)
+    {
+        PkConvAudioProcessor processor;
+        setRawParameter (processor, "conv1Pitch", static_cast<float> (semitones[index]));
+        processor.prepareToPlay (rate, 256);
+        processor.loadKernelFile (0, file);
+        runUntil (processor, [&] { return processor.getKernelDisplayData (0).filename == file.getFileName(); });
+        const auto data = processor.getKernelDisplayData (0);
+        toneAndLengthCorrect = toneAndLengthCorrect && data.waveform != nullptr
+            && data.waveform->channels[0].samples.size() == static_cast<size_t> (frames)
+            && std::abs (data.durationSeconds - 1.0) < 1.0e-12;
+        if (data.waveform == nullptr || data.waveform->channels[0].samples.size() != static_cast<size_t> (frames))
+            continue;
+        const auto& left = data.waveform->channels[0].samples;
+        const auto& right = data.waveform->channels[1].samples;
+        stereoAligned = stereoAligned && left == right;
+        const auto start = 4096;
+        const auto end = frames - 4096;
+        double squareSum = 0.0;
+        auto peak = 0.0;
+        for (int sample = start; sample < end; ++sample)
+        {
+            const auto value = static_cast<double> (left[static_cast<size_t> (sample)]);
+            squareSum += value * value;
+            peak = std::max (peak, std::abs (value));
+        }
+        rmsValues[index] = std::sqrt (squareSum / static_cast<double> (end - start));
+        peaks[index] = peak;
+        const auto semitoneRatio = std::pow (2.0, static_cast<double> (semitones[index]) / 12.0);
+        const auto frequency = 750.0 * semitoneRatio;
+        double real = 0.0, imaginary = 0.0;
+        for (int sample = start; sample < end; ++sample)
+        {
+            const auto phase = juce::MathConstants<double>::twoPi * frequency * sample / rate;
+            const auto value = static_cast<double> (left[static_cast<size_t> (sample)]);
+            real += value * std::cos (phase);
+            imaginary -= value * std::sin (phase);
+        }
+        const auto targetMagnitude = std::hypot (real, imaginary);
+        double offReal = 0.0, offImaginary = 0.0;
+        for (int sample = start; sample < end; ++sample)
+        {
+            const auto phase = juce::MathConstants<double>::twoPi * (frequency * 1.5) * sample / rate;
+            const auto value = static_cast<double> (left[static_cast<size_t> (sample)]);
+            offReal += value * std::cos (phase);
+            offImaginary -= value * std::sin (phase);
+        }
+        const auto offMagnitude = std::hypot (offReal, offImaginary);
+        toneAndLengthCorrect = toneAndLengthCorrect && targetMagnitude > 10.0 * offMagnitude;
+
+        auto minimumRms = std::numeric_limits<double>::max();
+        auto maximumRms = 0.0;
+        auto minimumBlock = 0;
+        auto maximumBlock = 0;
+        constexpr int window = 1024;
+        for (int first = start; first + window <= end; first += window)
+        {
+            double localSquareSum = 0.0;
+            for (int sample = first; sample < first + window; ++sample)
+            {
+                const auto value = static_cast<double> (left[static_cast<size_t> (sample)]);
+                localSquareSum += value * value;
+            }
+            const auto localRms = std::sqrt (localSquareSum / window);
+            if (localRms < minimumRms)
+            {
+                minimumRms = localRms;
+                minimumBlock = first;
+            }
+            if (localRms > maximumRms)
+            {
+                maximumRms = localRms;
+                maximumBlock = first;
+            }
+        }
+        minimumJoinBlock[index] = minimumBlock;
+        maximumJoinBlock[index] = maximumBlock;
+        joinVariationDb[index] = minimumRms > 0.0
+            ? 20.0 * std::log10 (maximumRms / minimumRms) : 999.0;
+        joinsStable = joinsStable && joinVariationDb[index] < 3.0;
+    }
+    bool levelWithinThreeDb = rmsValues[0] > 0.0;
+    for (size_t index = 1; index < rmsValues.size(); ++index)
+        levelWithinThreeDb = levelWithinThreeDb && rmsValues[index] > 0.0
+            && std::abs (20.0 * std::log10 (rmsValues[index] / rmsValues[0])) <= 3.0;
+    std::cout << "[INFO] Pitch fixture RMS neutral/-24/-12/+12/+24="
+              << rmsValues[0] << '/' << rmsValues[1] << '/' << rmsValues[2] << '/'
+              << rmsValues[3] << '/' << rmsValues[4] << " peak +24=" << peaks[4]
+              << " join-span-dB=" << joinVariationDb[0] << '/' << joinVariationDb[1] << '/'
+              << joinVariationDb[2] << '/' << joinVariationDb[3] << '/' << joinVariationDb[4]
+              << " -24 min/max blocks=" << minimumJoinBlock[1] << '/' << maximumJoinBlock[1] << '\n';
+    check (toneAndLengthCorrect && stereoAligned,
+           "pitch shift keeps exact sample count and duration, shifts the in-band tone at each semitone endpoint, and preserves identical stereo channels");
+    check (joinsStable,
+           "pitch-shifted steady tone has no greater than 3 dB short-time RMS variation across synthesis joins");
+    check (levelWithinThreeDb,
+           "pitch-shifted steady tone RMS at -24, -12, +12 and +24 st stays within 3 dB of neutral");
+}
+
+void testBandEqResponseOverlayCalibration()
+{
+    const auto neutral = PkConvAudioProcessor::bandEqResponseDb (800.0f, 800.0f, 0.0f, 44100.0);
+    const auto boost = PkConvAudioProcessor::bandEqResponseDb (800.0f, 800.0f, 18.0f, 44100.0);
+    const auto cut = PkConvAudioProcessor::bandEqResponseDb (800.0f, 800.0f, -18.0f, 44100.0);
+    const auto lowRateCentre = PkConvAudioProcessor::effectiveBandFrequency (12800.0f, 16000.0);
+    const auto widthOctaves = [] (float gainDb)
+    {
+        const auto halfGain = std::abs (gainDb) * 0.5f;
+        auto lower = 1000.0f;
+        auto upper = 1000.0f;
+        auto bestLowerError = std::numeric_limits<float>::max();
+        auto bestUpperError = std::numeric_limits<float>::max();
+        for (int step = 0; step <= 12000; ++step)
+        {
+            const auto proportion = static_cast<float> (step) / 12000.0f;
+            const auto frequency = 50.0f * std::pow (12800.0f / 50.0f, proportion);
+            const auto response = std::abs (PkConvAudioProcessor::bandEqResponseDb (
+                frequency, 1000.0f, gainDb, 44100.0));
+            const auto error = std::abs (response - halfGain);
+            if (frequency < 1000.0f && error < bestLowerError)
+            {
+                bestLowerError = error;
+                lower = frequency;
+            }
+            if (frequency > 1000.0f && error < bestUpperError)
+            {
+                bestUpperError = error;
+                upper = frequency;
+            }
+        }
+        return std::log2 (upper / lower);
+    };
+    const auto narrowSmallWidth = widthOctaves (2.0f);
+    const auto mediumWidth = widthOctaves (15.0f);
+    const auto maxBoostWidth = widthOctaves (30.0f);
+    const auto maxCutWidth = widthOctaves (-30.0f);
+    const auto qLow = PkConvAudioProcessor::bandEqQ (0.1f);
+    const auto qMid = PkConvAudioProcessor::bandEqQ (15.0f);
+    const auto qMax = PkConvAudioProcessor::bandEqQ (30.0f);
+    check (std::abs (qLow - 0.25f * std::pow (6.0f, 0.1f / 30.0f)) < 1.0e-5f
+           && std::abs (qMid - 0.25f * std::pow (6.0f, 0.5f)) < 1.0e-5f
+           && std::abs (qMax - 1.5f) < 1.0e-5f
+           && std::abs (neutral) < 1.0e-4f && std::abs (boost - 18.0f) < 0.05f
+           && std::abs (cut + 18.0f) < 0.05f
+           && PkConvAudioProcessor::bandEqResponseDb (800.0f, 1000.0f, 18.0f, 44100.0) < boost
+           && std::abs (lowRateCentre - 7840.0f) < 0.5f
+           && narrowSmallWidth > 3.0f && narrowSmallWidth < 5.5f
+           && mediumWidth > maxBoostWidth && mediumWidth < narrowSmallWidth
+           && maxBoostWidth > 0.7f && maxBoostWidth < 1.3f
+           && std::abs (maxBoostWidth - maxCutWidth) < 0.02f,
+           "EQ DSP/overlay share the new Q law, centre gain and low-rate frequency clamp");
+}
+
+void testEqAnnotationExtremeEditorRenders()
+{
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (44100.0, 64);
+    const auto fixture = writeAudioFile ("eq-annotation-render.wav", false,
+        makeNoiseKernel (2, 8192), 44100.0);
+    processor.loadKernelFile (0, fixture);
+    processor.loadKernelFile (1, fixture);
+    runUntil (processor, [&]
+    {
+        return processor.getKernelDisplayData (0).filename == fixture.getFileName()
+            && processor.getKernelDisplayData (1).filename == fixture.getFileName();
+    });
+    std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+    auto* frequencyOne = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "sharedControl12"));
+    auto* gainOne = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "sharedControl13"));
+    auto* frequencyTwo = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "sharedControl22"));
+    auto* gainTwo = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "sharedControl23"));
+    bool savedAll = frequencyOne != nullptr && gainOne != nullptr
+        && frequencyTwo != nullptr && gainTwo != nullptr;
+    if (! savedAll)
+    {
+        check (false, "actual editor renders large EQ labels at both frequency and gain extremes");
+        return;
+    }
+    const std::array<std::pair<float, float>, 4> extremes {{
+        { 50.0f, 30.0f }, { 50.0f, -30.0f },
+        { 12800.0f, 30.0f }, { 12800.0f, -30.0f }
+    }};
+    const std::array<std::pair<int, int>, 2> sizes {{ { 1248, 660 }, { 1080, 624 } }};
+    const auto out = outputFolder().getChildFile ("eq-annotation-final-stamped");
+    out.createDirectory();
+    for (size_t sizeIndex = 0; sizeIndex < sizes.size(); ++sizeIndex)
+    {
+        editor->setSize (sizes[sizeIndex].first, sizes[sizeIndex].second);
+        for (size_t extreme = 0; extreme < extremes.size(); ++extreme)
+        {
+            for (auto* slider : { frequencyOne, frequencyTwo })
+                slider->setValue (extremes[extreme].first, juce::sendNotificationSync);
+            for (auto* slider : { gainOne, gainTwo })
+                slider->setValue (extremes[extreme].second, juce::sendNotificationSync);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
+            const auto image = editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
+            const auto path = out.getChildFile ("eq-" + juce::String (sizeIndex == 0 ? "default" : "minimum")
+                + "-" + juce::String (extreme + 1) + ".png");
+            std::unique_ptr<juce::OutputStream> stream (path.createOutputStream());
+            juce::PNGImageFormat png;
+            savedAll = savedAll && image.isValid() && stream != nullptr
+                && png.writeImageToStream (image, *stream);
+        }
+    }
+    check (savedAll,
+           "actual editor renders large EQ labels at 50 Hz and 12.8 kHz with both gain signs at default and minimum size");
 }
 
 void testDecayOverlayUsesCurrentControlAcrossStaleDisplays()
@@ -924,7 +1307,7 @@ void testDynamicWindowSliderAndKeepTailsLayout()
         window->setValue (4.0, juce::sendNotificationSync);
         rangeCorrect = rangeCorrect && std::abs (window->getValue() - 4.0) < 0.001;
         auto* readout = dynamic_cast<juce::Label*> (findNamedComponent (*editor, "dynamicValue11"));
-        readoutCorrect = readout != nullptr && readout->getText() == "4(0.02s)";
+        readoutCorrect = readout != nullptr && readout->getText() == "4 (0.02s)";
         rangeCorrect = rangeCorrect && readoutCorrect;
         const auto dynamicFile = writeAudioFile ("window-slider-plays.wav", false,
             makeKernel (1, 12000), 44100.0);
@@ -968,7 +1351,7 @@ void testDynamicWindowSliderAndKeepTailsLayout()
         runUntil (processor, [&] { return processor.getDynamicKernelLength (0) == 4096; });
         twoKResetWorks = std::abs (window->getValue() - 2.0) < 0.001
             && parameter != nullptr && std::abs (parameter->load() - 2.0f) < 0.001f
-            && readout != nullptr && readout->getText() == "2(0.09s)"
+            && readout != nullptr && readout->getText() == "2 (0.09s)"
             && processor.getDynamicKernelLength (0) == 4096;
     }
     rangeCorrect = rangeCorrect && twoKResetWorks;
@@ -1029,7 +1412,7 @@ void testDynamicWindowSliderAndKeepTailsLayout()
                 - 2.0 * 0.6 - switchWidth;
             const auto trackGap = trackLeft - static_cast<double> (textRight + 1);
             const auto aligned = switchThumbX >= 0.0 && scatterThumbX >= 0.0
-                && std::abs (switchThumbX - scatterThumbX) <= 1.0;
+                && std::abs (switchThumbX - scatterThumbX - 6.0) <= 1.0;
             const auto clear = textRight >= 0 && trackGap >= 1.0
                 && stageLabel->isVisible() && stageSwitch->isVisible();
             tailsLayoutCorrect = tailsLayoutCorrect && aligned && clear;
@@ -2131,9 +2514,9 @@ void testDynamicLatestControlAndDspMeter()
             && std::abs (longWindowControl->getValue() - window) < 0.001
             && std::abs (shortWindowControl->getValue() - window) < 0.001
             && longWindowReadout != nullptr && longWindowReadout->getText()
-                .startsWith (juce::String (juce::roundToInt (window)) + "(")
+                .startsWith (juce::String (juce::roundToInt (window)) + " (")
             && shortWindowReadout != nullptr && shortWindowReadout->getText()
-                .startsWith (juce::String (juce::roundToInt (window)) + "(");
+                .startsWith (juce::String (juce::roundToInt (window)) + " (");
         juce::Thread::sleep (8);
     }
     runUntil (processor, [&] { return processor.getDynamicKernelLength (0) == 12800; }, 5000);
@@ -2741,7 +3124,7 @@ void testRoutingSelectorAlignment()
     {
         editor->setSize (width, height);
         auto* group1 = findNamedComponent (*editor, "stageGroup1");
-        auto* windowLabel = findNamedComponent (*editor, "Window size1");
+        auto* windowLabel = findNamedComponent (*editor, "Window Size1");
         auto* windowValue = findNamedComponent (*editor, "dynamicValue11");
         auto* window1 = findNamedComponent (*editor, "dynamicControl11");
         auto* speed1 = findNamedComponent (*editor, "dynamicControl12");
@@ -3221,6 +3604,31 @@ void testBandFrequencyRangeAndSliderDoubleClickDefaults()
     check (bandUiCorrect,
            "both Band Freq sliders use the 50 Hz–12.8 kHz log range, exact 800 Hz midpoint and 1 kHz default");
 
+    auto* ratioOne = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "sharedControl15"));
+    auto* ratioTwo = dynamic_cast<juce::Slider*> (findNamedComponent (*editor, "sharedControl25"));
+    auto* ratioLabelOne = dynamic_cast<juce::Label*> (findNamedComponent (*editor, "sharedValue15"));
+    auto* ratioLabelTwo = dynamic_cast<juce::Label*> (findNamedComponent (*editor, "sharedValue25"));
+    bool ratioUiCorrect = ratioOne != nullptr && ratioTwo != nullptr
+        && ratioLabelOne != nullptr && ratioLabelTwo != nullptr;
+    if (ratioUiCorrect)
+    {
+        ratioUiCorrect = std::abs (ratioOne->valueToProportionOfLength (1.0) - 0.0) < 1.0e-5
+            && std::abs (ratioOne->valueToProportionOfLength (10.0) - 0.5) < 1.0e-5
+            && std::abs (ratioOne->valueToProportionOfLength (100.0) - 1.0) < 1.0e-5
+            && std::abs (ratioTwo->valueToProportionOfLength (10.0) - 0.5) < 1.0e-5;
+        for (auto* ratioSlider : { ratioOne, ratioTwo })
+        {
+            ratioSlider->setValue (10.0, juce::sendNotificationSync);
+            ratioUiCorrect = ratioUiCorrect && std::abs (ratioSlider->getValue() - 10.0) < 1.0e-5;
+        }
+        ratioUiCorrect = ratioUiCorrect && ratioLabelOne->getText() == "10.0:1"
+            && ratioLabelTwo->getText() == "10.0:1"
+            && std::abs (processor.parameters.getRawParameterValue ("conv1CompRatio")->load() - 10.0f) < 0.01f
+            && std::abs (processor.parameters.getRawParameterValue ("conv2CompRatio")->load() - 10.0f) < 0.01f;
+    }
+    check (ratioUiCorrect,
+           "Comp Ratio maps 1:1, 10:1 and 100:1 evenly in log travel and shows one decimal with matching parameters");
+
     auto resetByDoubleClick = [&] (juce::Slider* slider, double changedValue,
                                    double expectedDefault, const juce::String& parameterId,
                                    const juce::String& label)
@@ -3316,10 +3724,10 @@ void testBandFrequencyRangeAndSliderDoubleClickDefaults()
         juce::String expectedText;
         if (shared && control == 1) expectedText = juce::String (expectedDefault, 2);
         else if (shared && control == 2) expectedText = "1.0 kHz";
-        else if (shared && control == 3) expectedText = "0 dB";
+        else if (shared && control == 3) expectedText = "0.00 dB";
         else if (shared && control == 4) expectedText = "+0 st";
-        else if (shared && control == 5) expectedText = "1:1";
-        else if (! shared && control == 1) expectedText = "4(0.09s)";
+        else if (shared && control == 5) expectedText = "1.0:1";
+        else if (! shared && control == 1) expectedText = "4 (0.09s)";
         else if (! shared && control == 2)
             expectedText = juce::String ("1.00") + juce::String::charToString (0x00d7);
         else if (! shared && control == 3) expectedText = "0.00";
@@ -3461,6 +3869,109 @@ void testBandFrequencyRangeAndSliderDoubleClickDefaults()
     check (modeSwitchCorrect,
            "entering Dynamic selects Uniform through the parameter path and keeps 4K while manual mode changes remain available");
 }
+
+void runLongKernelShapeLatencyHarness()
+{
+    const juce::File file (juce::SystemStats::getEnvironmentVariable ("PKCONV_SHAPE_LATENCY_WAV", {}));
+    if (! file.existsAsFile())
+    {
+        std::cerr << "Shape latency WAV is unavailable in the project harness.\n";
+        failures = 1;
+        return;
+    }
+    PkConvAudioProcessor processor;
+    processor.prepareToPlay (44100.0, 64);
+    processor.loadKernelFile (0, file);
+    runUntil (processor, [&]
+    {
+        return processor.getKernelDisplayData (0).filename == file.getFileName();
+    }, 30000);
+    const auto baselineDeadline = std::chrono::steady_clock::now() + std::chrono::seconds (120);
+    while (std::chrono::steady_clock::now() < baselineDeadline
+           && processor.getPreparedStaticBlockSize (0) == 0)
+    {
+        juce::AudioBuffer<float> block (2, 64);
+        block.clear();
+        juce::MidiBuffer midi;
+        processor.processBlock (block, midi);
+        juce::Thread::sleep (1);
+    }
+    if (processor.getPreparedStaticBlockSize (0) == 0)
+    {
+        std::cerr << "Initial full-kernel engine preparation did not settle within 120 seconds.\n";
+        failures = 1;
+        return;
+    }
+    for (int blockIndex = 0; blockIndex < 80; ++blockIndex)
+    {
+        juce::AudioBuffer<float> block (2, 64);
+        block.clear();
+        juce::MidiBuffer midi;
+        processor.processBlock (block, midi);
+    }
+
+    bool withinBudget = true;
+    double worstDisplayMs = 0.0;
+    double worstWetMs = 0.0;
+    const std::array<std::pair<juce::String, float>, 4> edits {{
+        { "Decay", 0.37f }, { "BandFreq", 800.0f },
+        { "BandGain", 12.0f }, { "Pitch", 7.0f }
+    }};
+    for (const auto& edit : edits)
+    {
+        setRawParameter (processor, PkConvAudioProcessor::dynamicParameterId (0, edit.first), edit.second);
+        const auto displayBegin = std::chrono::steady_clock::now();
+        const auto displayReady = [&]
+        {
+            const auto data = processor.getKernelDisplayData (0);
+            if (edit.first == "Decay") return std::abs (data.decay - edit.second) < 1.0e-4f;
+            if (edit.first == "BandFreq") return std::abs (data.bandFrequency - edit.second) < 0.02f;
+            if (edit.first == "BandGain") return std::abs (data.bandGain - edit.second) < 0.002f;
+            return data.pitch == juce::roundToInt (edit.second);
+        };
+        const auto wetReady = [&]
+        {
+            const auto active = processor.getActiveKernelShape (0);
+            const auto matches = edit.first == "Decay" ? std::abs (active.decay - edit.second) < 1.0e-4f
+                : edit.first == "BandFreq" ? std::abs (active.bandFrequency - edit.second) < 0.02f
+                : edit.first == "BandGain" ? std::abs (active.bandGain - edit.second) < 0.002f
+                : active.pitch == juce::roundToInt (edit.second);
+            return matches && active.transitionSamplesRemaining == 0;
+        };
+        while (std::chrono::steady_clock::now() - displayBegin < std::chrono::seconds (30)
+               && ! displayReady())
+        {
+            juce::AudioBuffer<float> block (2, 64);
+            block.clear();
+            juce::MidiBuffer midi;
+            processor.processBlock (block, midi);
+            juce::Thread::sleep (1);
+        }
+        const auto displayMs = std::chrono::duration<double, std::milli> (
+            std::chrono::steady_clock::now() - displayBegin).count();
+        const auto wetBegin = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - wetBegin < std::chrono::seconds (30)
+               && ! wetReady())
+        {
+            juce::AudioBuffer<float> block (2, 64);
+            block.clear();
+            juce::MidiBuffer midi;
+            processor.processBlock (block, midi);
+            juce::Thread::sleep (1);
+        }
+        const auto wetMs = std::chrono::duration<double, std::milli> (
+            std::chrono::steady_clock::now() - wetBegin).count();
+        std::cout << "[INFO] Long-kernel " << edit.first << "=" << edit.second
+                  << " waveform=" << displayMs << " ms, wet install+fade=" << wetMs << " ms\n";
+        worstDisplayMs = juce::jmax (worstDisplayMs, displayMs);
+        worstWetMs = juce::jmax (worstWetMs, wetMs);
+        withinBudget = withinBudget && displayReady() && wetReady()
+            && displayMs <= 500.0 && wetMs <= 500.0;
+    }
+    std::cout << "[INFO] Long-kernel worst waveform/wet update="
+              << worstDisplayMs << "/" << worstWetMs << " ms\n";
+    check (withinBudget, "132-second kernel edits update the complete waveform and wet output within 500 ms");
+}
 }
 
 int main()
@@ -3468,12 +3979,39 @@ int main()
     juce::ScopedJuceInitialiser_GUI initialiseJuce;
     std::cout << std::unitbuf;
     std::cout << "pkConv processor checks\n";
+    if (juce::SystemStats::getEnvironmentVariable ("PKCONV_PITCH_ONLY", {}).isNotEmpty())
+    {
+        testPitchReconstructionQualityAcrossRange();
+        std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
+        return failures == 0 ? 0 : 1;
+    }
+    if (juce::SystemStats::getEnvironmentVariable ("PKCONV_SHAPING_ONLY", {}).isNotEmpty())
+    {
+        testProcessedStaticKernelAndPreviewRepairs();
+        testPreselectedShapingOnFirstLoadAndCompRatioOutput();
+        testKernelEditResponseUnderRealtimePacing();
+        std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
+        return failures == 0 ? 0 : 1;
+    }
+    if (juce::SystemStats::getEnvironmentVariable ("PKCONV_EDITOR_ONLY", {}).isNotEmpty())
+    {
+        testEqAnnotationExtremeEditorRenders();
+        testWaveformScreenshotReferences();
+        std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
+        return failures == 0 ? 0 : 1;
+    }
     if (juce::SystemStats::getEnvironmentVariable ("PKCONV_MESSIAEN_WAV", {}).isNotEmpty())
     {
         if (juce::SystemStats::getEnvironmentVariable ("PKCONV_UNIFORM_TIMING", {}).isNotEmpty())
             runUniformTimingHarness();
         else
             runMessiaenLongKernelHarness();
+        std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
+        return failures == 0 ? 0 : 1;
+    }
+    if (juce::SystemStats::getEnvironmentVariable ("PKCONV_SHAPE_LATENCY_WAV", {}).isNotEmpty())
+    {
+        runLongKernelShapeLatencyHarness();
         std::cout << (failures == 0 ? "All checks passed.\n" : "Checks failed: ") << failures << '\n';
         return failures == 0 ? 0 : 1;
     }
@@ -3484,6 +4022,10 @@ int main()
     testWaveformUsesDecodedFileLevel();
     testProcessedStaticKernelAndPreviewRepairs();
     testPreselectedShapingOnFirstLoadAndCompRatioOutput();
+    testKernelEditResponseUnderRealtimePacing();
+    testPitchReconstructionQualityAcrossRange();
+    testBandEqResponseOverlayCalibration();
+    testEqAnnotationExtremeEditorRenders();
     testDecayOverlayUsesCurrentControlAcrossStaleDisplays();
     testDecaySliderSweepWithEditorTimerAndAudition();
     testDynamicWindowSliderAndKeepTailsLayout();
